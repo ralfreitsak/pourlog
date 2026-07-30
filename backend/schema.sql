@@ -1,0 +1,129 @@
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  avatar_url TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS friendships (
+  id TEXT PRIMARY KEY,
+  requester_id TEXT NOT NULL REFERENCES users(id),
+  addressee_id TEXT NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'PENDING',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  responded_at TEXT,
+  UNIQUE(requester_id, addressee_id)
+);
+
+CREATE TABLE IF NOT EXISTS drinks (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  brand TEXT,
+  category TEXT NOT NULL,
+  region TEXT,
+  barcode TEXT UNIQUE,
+  label_image_url TEXT,
+  avg_rating REAL NOT NULL DEFAULT 0,
+  ratings_count INTEGER NOT NULL DEFAULT 0,
+  created_by_id TEXT REFERENCES users(id),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(name, brand)
+);
+
+CREATE TABLE IF NOT EXISTS businesses (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL,
+  address TEXT,
+  latitude REAL,
+  longitude REAL,
+  tier TEXT NOT NULL DEFAULT 'FREE',
+  claimed_by_id TEXT REFERENCES users(id),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS business_members (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id),
+  user_id TEXT NOT NULL REFERENCES users(id),
+  role TEXT NOT NULL DEFAULT 'MANAGER',
+  UNIQUE(business_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS check_ins (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  drink_id TEXT NOT NULL REFERENCES drinks(id),
+  business_id TEXT REFERENCES businesses(id),
+  photo_url TEXT,
+  rating REAL,
+  note TEXT,
+  status TEXT NOT NULL,
+  visibility TEXT NOT NULL DEFAULT 'FRIENDS',
+  rated_at TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS reactions (
+  id TEXT PRIMARY KEY,
+  check_in_id TEXT NOT NULL REFERENCES check_ins(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  emoji TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(check_in_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS comments (
+  id TEXT PRIMARY KEY,
+  check_in_id TEXT NOT NULL REFERENCES check_ins(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  user_a_id TEXT NOT NULL REFERENCES users(id),
+  user_b_id TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(user_a_id, user_b_id)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  sender_id TEXT NOT NULL REFERENCES users(id),
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  read_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS menu_items (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id),
+  drink_id TEXT NOT NULL REFERENCES drinks(id),
+  price_cents INTEGER,
+  currency TEXT NOT NULL DEFAULT 'USD',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(business_id, drink_id)
+);
+
+CREATE TABLE IF NOT EXISTS sponsored_placements (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id),
+  drink_id TEXT NOT NULL REFERENCES drinks(id),
+  starts_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  ends_at TEXT NOT NULL,
+  impressions INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkins_user ON check_ins(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_checkins_drink ON check_ins(drink_id);
+CREATE INDEX IF NOT EXISTS idx_drinks_name ON drinks(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at);

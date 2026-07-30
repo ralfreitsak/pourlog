@@ -1,0 +1,1048 @@
+"""PourLog API rewritten from Express/PostgreSQL in dependency-free Python.
+
+Run with: python server.py
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+load_dotenv(ROOT / ".env")
+DATABASE_PATH = Path(os.environ.get("DATABASE_PATH", str(ROOT / "pourlog.db")))
+if not DATABASE_PATH.is_absolute():
+    DATABASE_PATH = ROOT / DATABASE_PATH
+JWT_SECRET = os.environ.get("JWT_SECRET", "development-secret-change-me")
+PORT = int(os.environ.get("PORT", "4000"))
+
+DB_LOCK = threading.RLock()
+DRINK_CATEGORIES = {"BEER", "WINE", "SPIRIT", "COCKTAIL", "OTHER"}
+BUSINESS_CATEGORIES = {"BAR", "RESTAURANT", "LIQUOR_STORE", "BREWERY", "WINERY", "OTHER"}
+VISIBILITIES = {"FRIENDS", "PRIVATE", "PUBLIC"}
+TIERS = {"FREE", "BASIC", "PRO"}
+
+
+class APIError(Exception):
+    def __init__(self, status: int, message: str, **extra: Any):
+        super().__init__(message)
+        self.status = status
+        self.payload = {"error": message, **extra}
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4()}"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def dict_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+def init_db() -> None:
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DATABASE_PATH)
+    try:
+        conn.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@contextmanager
+def database():
+    with DB_LOCK:
+        conn = sqlite3.connect(DATABASE_PATH)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def one(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> dict[str, Any] | None:
+    return dict_row(conn.execute(sql, params).fetchone())
+
+
+def many(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+    return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def require_text(body: dict, key: str, *, minimum: int = 1, maximum: int | None = None) -> str:
+    value = body.get(key)
+    if not isinstance(value, str) or len(value.strip()) < minimum:
+        raise APIError(400, f"{key} required")
+    value = value.strip()
+    if maximum is not None and len(value) > maximum:
+        raise APIError(400, f"{key} is too long")
+    return value
+
+
+def optional_text(body: dict, key: str, maximum: int | None = None) -> str | None:
+    value = body.get(key)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or (maximum is not None and len(value) > maximum):
+        raise APIError(400, f"Invalid {key}")
+    return value.strip()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 310_000)
+    return f"pbkdf2_sha256$310000${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        algorithm, rounds, salt_hex, digest_hex = encoded.split("$")
+        if algorithm != "pbkdf2_sha256":
+            return False
+        calculated = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), bytes.fromhex(salt_hex), int(rounds)
+        )
+        return hmac.compare_digest(calculated.hex(), digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def b64decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def create_token(user_id: str) -> str:
+    header = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = b64url(
+        json.dumps(
+            {"sub": user_id, "exp": int(time.time()) + 30 * 86400},
+            separators=(",", ":"),
+        ).encode()
+    )
+    unsigned = f"{header}.{payload}"
+    signature = b64url(hmac.new(JWT_SECRET.encode(), unsigned.encode(), hashlib.sha256).digest())
+    return f"{unsigned}.{signature}"
+
+
+def decode_token(token: str) -> str:
+    try:
+        header, payload, signature = token.split(".")
+        expected = b64url(
+            hmac.new(JWT_SECRET.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest()
+        )
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError
+        data = json.loads(b64decode(payload))
+        if data.get("exp", 0) < time.time() or not data.get("sub"):
+            raise ValueError
+        return str(data["sub"])
+    except Exception as exc:
+        raise APIError(401, "Invalid or expired token") from exc
+
+
+def friend_ids(conn: sqlite3.Connection, user_id: str) -> list[str]:
+    rows = many(
+        conn,
+        """SELECT CASE WHEN requester_id = ? THEN addressee_id ELSE requester_id END friend_id
+           FROM friendships
+           WHERE (requester_id = ? OR addressee_id = ?) AND status = 'ACCEPTED'""",
+        (user_id, user_id, user_id),
+    )
+    return [row["friend_id"] for row in rows]
+
+
+def placeholders(values: list[Any]) -> str:
+    return ",".join("?" for _ in values)
+
+
+def recompute_drink(conn: sqlite3.Connection, drink_id: str) -> None:
+    aggregate = one(
+        conn,
+        "SELECT COALESCE(AVG(rating), 0) avg, COUNT(rating) count FROM check_ins WHERE drink_id = ?",
+        (drink_id,),
+    )
+    conn.execute(
+        "UPDATE drinks SET avg_rating = ?, ratings_count = ? WHERE id = ?",
+        (aggregate["avg"], aggregate["count"], drink_id),
+    )
+
+
+def membership(conn: sqlite3.Connection, business_id: str, user_id: str) -> dict[str, Any]:
+    row = one(
+        conn,
+        "SELECT * FROM business_members WHERE business_id = ? AND user_id = ?",
+        (business_id, user_id),
+    )
+    if not row:
+        raise APIError(403, "Not a member of this business")
+    return row
+
+
+def public_user(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "email": row.get("email"),
+        "displayName": row["display_name"],
+        "avatarUrl": row.get("avatar_url"),
+    }
+
+
+class PourLogHandler(BaseHTTPRequestHandler):
+    server_version = "PourLogPython/1.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write(f'{self.address_string()} - [{self.log_date_time_string()}] {fmt % args}\n')
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self._headers()
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        self._dispatch()
+
+    def do_POST(self) -> None:
+        self._dispatch()
+
+    def do_PATCH(self) -> None:
+        self._dispatch()
+
+    def do_DELETE(self) -> None:
+        self._dispatch()
+
+    def _headers(self, content_type: str = "application/json; charset=utf-8") -> None:
+        self.send_header("Content-Type", content_type)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+
+    def respond(self, payload: Any = None, status: int = 200) -> None:
+        data = b"" if status == 204 else json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self._headers()
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length == 0:
+            return {}
+        if length > 12_000_000:
+            raise APIError(413, "Request body too large")
+        try:
+            value = json.loads(self.rfile.read(length))
+            if not isinstance(value, dict):
+                raise ValueError
+            return value
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise APIError(400, "Invalid JSON body") from exc
+
+    def authenticate(self) -> str:
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Bearer "):
+            raise APIError(401, "Missing bearer token")
+        return decode_token(header[7:])
+
+    def _dispatch(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
+        try:
+            if self.command == "GET" and path == "/health":
+                return self.respond({"ok": True})
+            if self.command == "POST" and path == "/auth/register":
+                return self.register()
+            if self.command == "POST" and path == "/auth/login":
+                return self.login()
+
+            user_id = self.authenticate()
+            if self.command == "GET" and path == "/me":
+                return self.me(user_id)
+            if path == "/friends" and self.command == "GET":
+                return self.get_friends(user_id)
+            if path == "/friends/requests" and self.command == "POST":
+                return self.friend_request(user_id)
+            if path == "/friends/requests/incoming" and self.command == "GET":
+                return self.incoming_requests(user_id)
+
+            match = re.fullmatch(r"/friends/requests/([^/]+)/(accept|decline)", path)
+            if match and self.command == "POST":
+                return self.friend_response(user_id, match.group(1), match.group(2))
+
+            if path == "/drinks/search" and self.command == "GET":
+                return self.search_drinks(user_id, query)
+            if path == "/drinks" and self.command == "POST":
+                return self.create_drink(user_id)
+            match = re.fullmatch(r"/drinks/barcode/([^/]+)", path)
+            if match and self.command == "GET":
+                return self.barcode(user_id, match.group(1))
+            match = re.fullmatch(r"/drinks/([^/]+)", path)
+            if match and self.command == "GET":
+                return self.get_drink(user_id, match.group(1))
+
+            if path == "/checkins" and self.command == "POST":
+                return self.create_checkin(user_id)
+            if path == "/checkins/pending" and self.command == "GET":
+                return self.pending_checkins(user_id)
+            match = re.fullmatch(r"/checkins/([^/]+)/rate", path)
+            if match and self.command == "PATCH":
+                return self.rate_checkin(user_id, match.group(1))
+            match = re.fullmatch(r"/checkins/([^/]+)/(reactions|comments)", path)
+            if match:
+                return self.social(user_id, match.group(1), match.group(2))
+            match = re.fullmatch(r"/checkins/([^/]+)", path)
+            if match and self.command == "GET":
+                return self.get_checkin(user_id, match.group(1))
+
+            if path == "/conversations" and self.command == "GET":
+                return self.get_conversations(user_id)
+            if path == "/conversations" and self.command == "POST":
+                return self.start_conversation(user_id)
+            match = re.fullmatch(r"/conversations/([^/]+)/messages", path)
+            if match:
+                return self.conversation_messages(user_id, match.group(1))
+
+            if path == "/feed" and self.command == "GET":
+                return self.feed(user_id, query)
+            if path == "/leaderboard" and self.command == "GET":
+                return self.leaderboard(user_id)
+
+            if path == "/businesses/search" and self.command == "GET":
+                return self.search_businesses(user_id, query)
+            if path == "/businesses" and self.command == "POST":
+                return self.create_business(user_id)
+            match = re.fullmatch(
+                r"/businesses/([^/]+)(?:/(members|tier|menu|analytics|sponsor))?", path
+            )
+            if match:
+                return self.business_route(user_id, match.group(1), match.group(2))
+            raise APIError(404, "Not found")
+        except APIError as exc:
+            self.respond(exc.payload, exc.status)
+        except sqlite3.IntegrityError as exc:
+            self.respond({"error": "Conflict", "details": str(exc)}, 409)
+        except Exception as exc:
+            self.log_error("Unhandled error: %r", exc)
+            self.respond({"error": "Internal server error"}, 500)
+
+    def register(self) -> None:
+        body = self.json_body()
+        username = require_text(body, "username", minimum=3, maximum=30)
+        email = require_text(body, "email")
+        password = require_text(body, "password", minimum=8)
+        display_name = require_text(body, "displayName", maximum=60)
+        if not re.fullmatch(r"[A-Za-z0-9_]+", username) or "@" not in email:
+            raise APIError(400, "Invalid input")
+        with database() as conn:
+            existing = one(
+                conn,
+                "SELECT id FROM users WHERE username = ? OR email = ?",
+                (username, email),
+            )
+            if existing:
+                raise APIError(409, "Username or email already in use")
+            user_id = new_id("usr")
+            conn.execute(
+                "INSERT INTO users(id,username,email,password_hash,display_name) VALUES(?,?,?,?,?)",
+                (user_id, username, email, hash_password(password), display_name),
+            )
+        self.respond(
+            {
+                "token": create_token(user_id),
+                "user": {"id": user_id, "username": username, "displayName": display_name},
+            },
+            201,
+        )
+
+    def login(self) -> None:
+        body = self.json_body()
+        username = require_text(body, "username")
+        password = require_text(body, "password")
+        with database() as conn:
+            user = one(conn, "SELECT * FROM users WHERE username = ?", (username,))
+        if not user or not verify_password(password, user["password_hash"]):
+            raise APIError(401, "Invalid username or password")
+        self.respond(
+            {
+                "token": create_token(user["id"]),
+                "user": {
+                    "id": user["id"],
+                    "username": user["username"],
+                    "displayName": user["display_name"],
+                },
+            }
+        )
+
+    def me(self, user_id: str) -> None:
+        with database() as conn:
+            user = one(conn, "SELECT * FROM users WHERE id = ?", (user_id,))
+        if not user:
+            raise APIError(404, "User not found")
+        self.respond(public_user(user))
+
+    def friend_request(self, user_id: str) -> None:
+        username = require_text(self.json_body(), "username")
+        with database() as conn:
+            target = one(conn, "SELECT id FROM users WHERE username = ?", (username,))
+            if not target:
+                raise APIError(404, "No user with that username")
+            if target["id"] == user_id:
+                raise APIError(400, "Can't friend yourself")
+            reverse = one(
+                conn,
+                "SELECT * FROM friendships WHERE requester_id = ? AND addressee_id = ?",
+                (target["id"], user_id),
+            )
+            if reverse:
+                if reverse["status"] == "ACCEPTED":
+                    return self.respond({"status": "ACCEPTED", "note": "Already friends"})
+                conn.execute(
+                    "UPDATE friendships SET status='ACCEPTED', responded_at=? WHERE id=?",
+                    (utc_now(), reverse["id"]),
+                )
+                return self.respond({"status": "ACCEPTED"})
+            existing = one(
+                conn,
+                "SELECT status FROM friendships WHERE requester_id = ? AND addressee_id = ?",
+                (user_id, target["id"]),
+            )
+            if existing:
+                return self.respond({"status": existing["status"], "note": "Request already exists"})
+            conn.execute(
+                "INSERT INTO friendships(id,requester_id,addressee_id,status) VALUES(?,?,?,'PENDING')",
+                (new_id("frq"), user_id, target["id"]),
+            )
+        self.respond({"status": "PENDING"}, 201)
+
+    def friend_response(self, user_id: str, request_id: str, action: str) -> None:
+        with database() as conn:
+            request = one(
+                conn,
+                "SELECT * FROM friendships WHERE id = ? AND addressee_id = ?",
+                (request_id, user_id),
+            )
+            if not request:
+                raise APIError(404, "Request not found")
+            status = "ACCEPTED" if action == "accept" else "DECLINED"
+            conn.execute(
+                "UPDATE friendships SET status=?, responded_at=? WHERE id=?",
+                (status, utc_now(), request_id),
+            )
+        self.respond({"status": status})
+
+    def incoming_requests(self, user_id: str) -> None:
+        with database() as conn:
+            rows = many(
+                conn,
+                """SELECT f.id friendship_id, u.id user_id, u.username, u.display_name
+                   FROM friendships f JOIN users u ON u.id=f.requester_id
+                   WHERE f.addressee_id=? AND f.status='PENDING'
+                   ORDER BY f.created_at DESC""",
+                (user_id,),
+            )
+        self.respond(rows)
+
+    def get_friends(self, user_id: str) -> None:
+        with database() as conn:
+            rows = many(
+                conn,
+                """SELECT u.id, u.username, u.display_name displayName
+                   FROM friendships f
+                   JOIN users u ON u.id=CASE WHEN f.requester_id=? THEN f.addressee_id ELSE f.requester_id END
+                   WHERE (f.requester_id=? OR f.addressee_id=?) AND f.status='ACCEPTED'
+                   ORDER BY u.display_name""",
+                (user_id, user_id, user_id),
+            )
+        self.respond(rows)
+
+    def search_drinks(self, user_id: str, query: dict[str, str]) -> None:
+        term = query.get("q", "").strip()
+        category = query.get("category", "").upper() or None
+        if not term:
+            return self.respond([])
+        with database() as conn:
+            friends = friend_ids(conn, user_id)
+            params: list[Any] = [f"%{term}%"]
+            category_clause = ""
+            if category:
+                category_clause = " AND d.category=?"
+                params.append(category)
+            sponsored = many(
+                conn,
+                """SELECT sp.id placementId,d.id,d.name,d.brand,d.category,d.region,
+                          d.avg_rating avgRating,d.ratings_count ratingsCount,b.name sponsorName
+                   FROM sponsored_placements sp JOIN drinks d ON d.id=sp.drink_id
+                   JOIN businesses b ON b.id=sp.business_id
+                   WHERE d.name LIKE ? COLLATE NOCASE
+                     AND datetime('now') BETWEEN datetime(sp.starts_at) AND datetime(sp.ends_at)
+                   GROUP BY d.id ORDER BY sp.created_at DESC LIMIT 3""",
+                (f"%{term}%",),
+            )
+            if sponsored:
+                conn.executemany(
+                    "UPDATE sponsored_placements SET impressions=impressions+1 WHERE id=?",
+                    [(row["placementId"],) for row in sponsored],
+                )
+            organic = many(
+                conn,
+                f"""SELECT d.id,d.name,d.brand,d.category,d.region,d.avg_rating avgRating,
+                           d.ratings_count ratingsCount
+                    FROM drinks d WHERE d.name LIKE ? COLLATE NOCASE {category_clause}
+                    ORDER BY d.ratings_count DESC,d.name LIMIT 20""",
+                tuple(params),
+            )
+            sponsored_ids = {row["id"] for row in sponsored}
+            drinks = []
+            for row in sponsored:
+                row.pop("placementId", None)
+                row["sponsored"] = True
+                drinks.append(row)
+            drinks.extend(row for row in organic if row["id"] not in sponsored_ids)
+            drinks = drinks[:20]
+            ratings: dict[str, list[dict[str, Any]]] = {}
+            if friends and drinks:
+                drink_ids = [row["id"] for row in drinks]
+                sql = f"""SELECT c.drink_id drinkId,u.display_name displayName,c.rating
+                          FROM check_ins c JOIN users u ON u.id=c.user_id
+                          WHERE c.drink_id IN ({placeholders(drink_ids)})
+                            AND c.user_id IN ({placeholders(friends)}) AND c.rating IS NOT NULL
+                          ORDER BY c.created_at DESC"""
+                for row in many(conn, sql, tuple(drink_ids + friends)):
+                    ratings.setdefault(row.pop("drinkId"), []).append(row)
+            for drink in drinks:
+                friend_ratings = ratings.get(drink["id"], [])
+                drink["friendsAvgRating"] = (
+                    sum(row["rating"] for row in friend_ratings) / len(friend_ratings)
+                    if friend_ratings
+                    else None
+                )
+                drink["friendsWhoRated"] = friend_ratings
+        self.respond(drinks)
+
+    def get_drink(self, user_id: str, drink_id: str) -> None:
+        with database() as conn:
+            drink = one(
+                conn,
+                """SELECT id,name,brand,category,region,avg_rating avgRating,
+                          ratings_count ratingsCount,barcode,label_image_url labelImageUrl
+                   FROM drinks WHERE id=?""",
+                (drink_id,),
+            )
+            if not drink:
+                raise APIError(404, "Drink not found")
+            friends = friend_ids(conn, user_id)
+            rated: list[dict[str, Any]] = []
+            if friends:
+                rated = many(
+                    conn,
+                    f"""SELECT u.display_name displayName,c.rating,c.note,c.created_at createdAt
+                        FROM check_ins c JOIN users u ON u.id=c.user_id
+                        WHERE c.drink_id=? AND c.user_id IN ({placeholders(friends)})
+                          AND c.rating IS NOT NULL ORDER BY c.created_at DESC""",
+                    tuple([drink_id] + friends),
+                )
+            drink["friendsWhoRated"] = rated
+        self.respond(drink)
+
+    def create_drink(self, user_id: str) -> None:
+        body = self.json_body()
+        name = require_text(body, "name")
+        category = str(body.get("category", "")).upper()
+        if category not in DRINK_CATEGORIES:
+            raise APIError(400, "Invalid input")
+        brand = optional_text(body, "brand")
+        region = optional_text(body, "region")
+        barcode = optional_text(body, "barcode")
+        with database() as conn:
+            existing = one(
+                conn,
+                "SELECT id FROM drinks WHERE name=? AND brand IS ?",
+                (name, brand),
+            )
+            if existing:
+                return self.respond({"id": existing["id"], "reused": True})
+            drink_id = new_id("drk")
+            conn.execute(
+                """INSERT INTO drinks(id,name,brand,category,region,barcode,created_by_id)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (drink_id, name, brand, category, region, barcode, user_id),
+            )
+        self.respond({"id": drink_id, "reused": False}, 201)
+
+    def barcode(self, user_id: str, code: str) -> None:
+        del user_id
+        with database() as conn:
+            drink = one(
+                conn,
+                """SELECT id,name,brand,category,avg_rating avgRating,ratings_count ratingsCount
+                   FROM drinks WHERE barcode=?""",
+                (code,),
+            )
+        if not drink:
+            raise APIError(404, "No catalog match for that barcode yet", matched=False)
+        self.respond({"matched": True, "drink": drink})
+
+    def create_checkin(self, user_id: str) -> None:
+        body = self.json_body()
+        drink_id = require_text(body, "drinkId")
+        business_id = optional_text(body, "businessId")
+        photo_url = optional_text(body, "photoUrl")
+        note = optional_text(body, "note", 500)
+        visibility = body.get("visibility", "FRIENDS")
+        rating = body.get("rating")
+        if rating is not None and (not isinstance(rating, (int, float)) or not 1 <= rating <= 5):
+            raise APIError(400, "Invalid input")
+        if visibility not in VISIBILITIES:
+            raise APIError(400, "Invalid input")
+        if rating is None and not photo_url:
+            raise APIError(400, "Provide a rating, a photo, or both")
+        with database() as conn:
+            if not one(conn, "SELECT id FROM drinks WHERE id=?", (drink_id,)):
+                raise APIError(404, "Drink not found")
+            if business_id and not one(conn, "SELECT id FROM businesses WHERE id=?", (business_id,)):
+                raise APIError(404, "Business not found")
+            checkin_id = new_id("chk")
+            status = "RATED" if rating is not None else "PENDING_RATING"
+            conn.execute(
+                """INSERT INTO check_ins
+                   (id,user_id,drink_id,business_id,photo_url,rating,note,status,visibility,rated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    checkin_id,
+                    user_id,
+                    drink_id,
+                    business_id,
+                    photo_url,
+                    rating,
+                    note,
+                    status,
+                    visibility,
+                    utc_now() if rating is not None else None,
+                ),
+            )
+            if rating is not None:
+                recompute_drink(conn, drink_id)
+        self.respond({"id": checkin_id, "status": status}, 201)
+
+    def pending_checkins(self, user_id: str) -> None:
+        with database() as conn:
+            rows = many(
+                conn,
+                """SELECT c.id,c.photo_url photoUrl,c.note,c.created_at createdAt,
+                          d.id drinkId,d.name drinkName,d.category
+                   FROM check_ins c JOIN drinks d ON d.id=c.drink_id
+                   WHERE c.user_id=? AND c.status='PENDING_RATING' ORDER BY c.created_at""",
+                (user_id,),
+            )
+        self.respond(rows)
+
+    def rate_checkin(self, user_id: str, checkin_id: str) -> None:
+        body = self.json_body()
+        rating = body.get("rating")
+        note = optional_text(body, "note", 500)
+        if not isinstance(rating, (int, float)) or not 1 <= rating <= 5:
+            raise APIError(400, "rating (1-5) required")
+        with database() as conn:
+            checkin = one(
+                conn,
+                "SELECT * FROM check_ins WHERE id=? AND user_id=?",
+                (checkin_id, user_id),
+            )
+            if not checkin:
+                raise APIError(404, "Checkin not found")
+            conn.execute(
+                """UPDATE check_ins SET rating=?,note=COALESCE(?,note),status='RATED',rated_at=?
+                   WHERE id=?""",
+                (rating, note, utc_now(), checkin_id),
+            )
+            recompute_drink(conn, checkin["drink_id"])
+        self.respond({"id": checkin_id, "status": "RATED", "rating": rating})
+
+    def get_checkin(self, user_id: str, checkin_id: str) -> None:
+        del user_id
+        with database() as conn:
+            row = one(
+                conn,
+                """SELECT c.id,c.photo_url photoUrl,c.rating,c.note,c.status,c.visibility,
+                          c.created_at createdAt,u.display_name displayName,u.username,
+                          d.id drinkId,d.name drinkName,d.category
+                   FROM check_ins c JOIN users u ON u.id=c.user_id
+                   JOIN drinks d ON d.id=c.drink_id WHERE c.id=?""",
+                (checkin_id,),
+            )
+        if not row:
+            raise APIError(404, "Checkin not found")
+        self.respond(row)
+
+    def social(self, user_id: str, checkin_id: str, kind: str) -> None:
+        with database() as conn:
+            if not one(conn, "SELECT id FROM check_ins WHERE id=?", (checkin_id,)):
+                raise APIError(404, "Checkin not found")
+            if kind == "reactions":
+                if self.command == "GET":
+                    return self.respond(
+                        many(
+                            conn,
+                            """SELECT r.emoji,u.display_name displayName FROM reactions r
+                               JOIN users u ON u.id=r.user_id WHERE r.check_in_id=?
+                               ORDER BY r.created_at""",
+                            (checkin_id,),
+                        )
+                    )
+                if self.command == "DELETE":
+                    conn.execute(
+                        "DELETE FROM reactions WHERE check_in_id=? AND user_id=?",
+                        (checkin_id, user_id),
+                    )
+                    return self.respond(status=204)
+                if self.command == "POST":
+                    emoji = require_text(self.json_body(), "emoji", maximum=8)
+                    conn.execute(
+                        """INSERT INTO reactions(id,check_in_id,user_id,emoji) VALUES(?,?,?,?)
+                           ON CONFLICT(check_in_id,user_id)
+                           DO UPDATE SET emoji=excluded.emoji,created_at=CURRENT_TIMESTAMP""",
+                        (new_id("rxn"), checkin_id, user_id, emoji),
+                    )
+                    return self.respond({"checkInId": checkin_id, "emoji": emoji}, 201)
+            if kind == "comments":
+                if self.command == "GET":
+                    return self.respond(
+                        many(
+                            conn,
+                            """SELECT c.id,c.body,c.created_at createdAt,u.display_name displayName
+                               FROM comments c JOIN users u ON u.id=c.user_id
+                               WHERE c.check_in_id=? ORDER BY c.created_at""",
+                            (checkin_id,),
+                        )
+                    )
+                if self.command == "POST":
+                    text = require_text(self.json_body(), "body", maximum=500)
+                    comment_id = new_id("cmt")
+                    conn.execute(
+                        "INSERT INTO comments(id,check_in_id,user_id,body) VALUES(?,?,?,?)",
+                        (comment_id, checkin_id, user_id, text),
+                    )
+                    return self.respond({"id": comment_id}, 201)
+        raise APIError(404, "Not found")
+
+    def start_conversation(self, user_id: str) -> None:
+        username = require_text(self.json_body(), "username")
+        with database() as conn:
+            target = one(conn, "SELECT id FROM users WHERE username=?", (username,))
+            if not target:
+                raise APIError(404, "No user with that username")
+            if target["id"] == user_id:
+                raise APIError(400, "Can't start a conversation with yourself")
+            user_a, user_b = sorted((user_id, target["id"]))
+            existing = one(
+                conn,
+                "SELECT id FROM conversations WHERE user_a_id=? AND user_b_id=?",
+                (user_a, user_b),
+            )
+            if existing:
+                return self.respond({"id": existing["id"]})
+            conversation_id = new_id("cnv")
+            conn.execute(
+                "INSERT INTO conversations(id,user_a_id,user_b_id) VALUES(?,?,?)",
+                (conversation_id, user_a, user_b),
+            )
+        self.respond({"id": conversation_id}, 201)
+
+    def get_conversations(self, user_id: str) -> None:
+        with database() as conn:
+            rows = many(
+                conn,
+                """SELECT c.id,other.id otherUserId,other.display_name otherDisplayName,
+                          other.username otherUsername,
+                          (SELECT body FROM messages WHERE conversation_id=c.id
+                           ORDER BY created_at DESC LIMIT 1) lastMessage,
+                          (SELECT created_at FROM messages WHERE conversation_id=c.id
+                           ORDER BY created_at DESC LIMIT 1) lastMessageAt
+                   FROM conversations c
+                   JOIN users other ON other.id=CASE WHEN c.user_a_id=? THEN c.user_b_id ELSE c.user_a_id END
+                   WHERE c.user_a_id=? OR c.user_b_id=?
+                   ORDER BY lastMessageAt DESC""",
+                (user_id, user_id, user_id),
+            )
+        self.respond(rows)
+
+    def conversation_messages(self, user_id: str, conversation_id: str) -> None:
+        with database() as conn:
+            conversation = one(
+                conn,
+                """SELECT * FROM conversations WHERE id=?
+                   AND (user_a_id=? OR user_b_id=?)""",
+                (conversation_id, user_id, user_id),
+            )
+            if not conversation:
+                raise APIError(404, "Conversation not found")
+            if self.command == "GET":
+                return self.respond(
+                    many(
+                        conn,
+                        """SELECT id,sender_id senderId,body,created_at createdAt,read_at readAt
+                           FROM messages WHERE conversation_id=? ORDER BY created_at""",
+                        (conversation_id,),
+                    )
+                )
+            if self.command == "POST":
+                body = require_text(self.json_body(), "body", maximum=2000)
+                message_id = new_id("msg")
+                conn.execute(
+                    "INSERT INTO messages(id,conversation_id,sender_id,body) VALUES(?,?,?,?)",
+                    (message_id, conversation_id, user_id, body),
+                )
+                return self.respond({"id": message_id}, 201)
+        raise APIError(404, "Not found")
+
+    def feed(self, user_id: str, query: dict[str, str]) -> None:
+        try:
+            limit = min(max(int(query.get("limit", "30")), 1), 100)
+        except ValueError:
+            limit = 30
+        with database() as conn:
+            circle = [user_id, *friend_ids(conn, user_id)]
+            rows = many(
+                conn,
+                f"""SELECT c.id,c.rating,c.note,c.photo_url photoUrl,c.status,c.created_at createdAt,
+                           u.display_name displayName,u.username,d.id drinkId,d.name drinkName,d.category,
+                           (SELECT COUNT(*) FROM reactions WHERE check_in_id=c.id) reactionCount,
+                           (SELECT COUNT(*) FROM comments WHERE check_in_id=c.id) commentCount
+                    FROM check_ins c JOIN users u ON u.id=c.user_id
+                    JOIN drinks d ON d.id=c.drink_id
+                    WHERE c.user_id IN ({placeholders(circle)})
+                      AND c.visibility!='PRIVATE' AND c.status='RATED'
+                    ORDER BY c.created_at DESC LIMIT ?""",
+                tuple(circle + [limit]),
+            )
+        self.respond(rows)
+
+    def leaderboard(self, user_id: str) -> None:
+        with database() as conn:
+            circle = [user_id, *friend_ids(conn, user_id)]
+            rows = many(
+                conn,
+                f"""SELECT u.id,u.display_name displayName,COUNT(c.id) checkInCount,
+                           AVG(c.rating) avgRatingGiven
+                    FROM users u LEFT JOIN check_ins c ON c.user_id=u.id AND c.status='RATED'
+                    WHERE u.id IN ({placeholders(circle)})
+                    GROUP BY u.id,u.display_name ORDER BY checkInCount DESC""",
+                tuple(circle),
+            )
+        self.respond(rows)
+
+    def create_business(self, user_id: str) -> None:
+        body = self.json_body()
+        name = require_text(body, "name")
+        category = str(body.get("category", "")).upper()
+        if category not in BUSINESS_CATEGORIES:
+            raise APIError(400, "Invalid input")
+        address = optional_text(body, "address")
+        latitude, longitude = body.get("latitude"), body.get("longitude")
+        if latitude is not None and not isinstance(latitude, (int, float)):
+            raise APIError(400, "Invalid latitude")
+        if longitude is not None and not isinstance(longitude, (int, float)):
+            raise APIError(400, "Invalid longitude")
+        business_id = new_id("biz")
+        with database() as conn:
+            conn.execute(
+                """INSERT INTO businesses
+                   (id,name,category,address,latitude,longitude,claimed_by_id)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (business_id, name, category, address, latitude, longitude, user_id),
+            )
+            conn.execute(
+                """INSERT INTO business_members(id,business_id,user_id,role)
+                   VALUES(?,?,?,'OWNER')""",
+                (new_id("bmb"), business_id, user_id),
+            )
+        self.respond({"id": business_id, "tier": "FREE"}, 201)
+
+    def search_businesses(self, user_id: str, query: dict[str, str]) -> None:
+        del user_id
+        term = query.get("q", "").strip()
+        if not term:
+            return self.respond([])
+        with database() as conn:
+            rows = many(
+                conn,
+                """SELECT id,name,category,address,tier FROM businesses
+                   WHERE name LIKE ? COLLATE NOCASE
+                   ORDER BY CASE tier WHEN 'PRO' THEN 0 WHEN 'BASIC' THEN 1 ELSE 2 END,name
+                   LIMIT 20""",
+                (f"%{term}%",),
+            )
+        self.respond(rows)
+
+    def business_route(self, user_id: str, business_id: str, action: str | None) -> None:
+        with database() as conn:
+            business = one(conn, "SELECT * FROM businesses WHERE id=?", (business_id,))
+            if not business:
+                raise APIError(404, "Business not found")
+            if action is None and self.command == "GET":
+                menu = many(
+                    conn,
+                    """SELECT m.id,m.price_cents priceCents,m.currency,d.id drinkId,
+                              d.name drinkName,d.category,d.avg_rating avgRating
+                       FROM menu_items m JOIN drinks d ON d.id=m.drink_id
+                       WHERE m.business_id=? AND m.is_active=1 ORDER BY d.name""",
+                    (business_id,),
+                )
+                return self.respond(
+                    {
+                        "id": business["id"],
+                        "name": business["name"],
+                        "category": business["category"],
+                        "address": business["address"],
+                        "latitude": business["latitude"],
+                        "longitude": business["longitude"],
+                        "tier": business["tier"],
+                        "menu": menu,
+                    }
+                )
+            member = membership(conn, business_id, user_id)
+            if action == "members" and self.command == "POST":
+                if member["role"] != "OWNER":
+                    raise APIError(403, "Only an owner can add members")
+                body = self.json_body()
+                username = require_text(body, "username")
+                role = body.get("role", "MANAGER")
+                if role not in {"OWNER", "MANAGER"}:
+                    raise APIError(400, "Invalid role")
+                target = one(conn, "SELECT id FROM users WHERE username=?", (username,))
+                if not target:
+                    raise APIError(404, "No user with that username")
+                conn.execute(
+                    """INSERT INTO business_members(id,business_id,user_id,role) VALUES(?,?,?,?)
+                       ON CONFLICT(business_id,user_id) DO UPDATE SET role=excluded.role""",
+                    (new_id("bmb"), business_id, target["id"], role),
+                )
+                return self.respond({"ok": True}, 201)
+            if action == "tier" and self.command == "PATCH":
+                if member["role"] != "OWNER":
+                    raise APIError(403, "Only an owner can change billing")
+                tier = self.json_body().get("tier")
+                if tier not in TIERS:
+                    raise APIError(400, "tier must be FREE, BASIC, or PRO")
+                conn.execute("UPDATE businesses SET tier=? WHERE id=?", (tier, business_id))
+                return self.respond({"id": business_id, "tier": tier})
+            if action == "menu" and self.command == "POST":
+                if business["tier"] == "FREE":
+                    raise APIError(402, "Menu publishing requires the BASIC or PRO tier")
+                body = self.json_body()
+                drink_id = require_text(body, "drinkId")
+                price = body.get("priceCents")
+                currency = body.get("currency", "USD")
+                if price is not None and (not isinstance(price, int) or price <= 0):
+                    raise APIError(400, "Invalid priceCents")
+                if not isinstance(currency, str) or len(currency) != 3:
+                    raise APIError(400, "Invalid currency")
+                if not one(conn, "SELECT id FROM drinks WHERE id=?", (drink_id,)):
+                    raise APIError(404, "Drink not found")
+                conn.execute(
+                    """INSERT INTO menu_items(id,business_id,drink_id,price_cents,currency)
+                       VALUES(?,?,?,?,?)
+                       ON CONFLICT(business_id,drink_id)
+                       DO UPDATE SET price_cents=excluded.price_cents,
+                                     currency=excluded.currency,is_active=1""",
+                    (new_id("mnu"), business_id, drink_id, price, currency.upper()),
+                )
+                return self.respond({"ok": True}, 201)
+            if action == "analytics" and self.command == "GET":
+                totals = one(
+                    conn,
+                    """SELECT COUNT(*) checkInCount,AVG(rating) avgRating,
+                              COUNT(DISTINCT user_id) uniqueDrinkers
+                       FROM check_ins WHERE business_id=? AND status='RATED'""",
+                    (business_id,),
+                )
+                top = many(
+                    conn,
+                    """SELECT d.id,d.name,COUNT(c.id) checkInCount,AVG(c.rating) avgRatingHere
+                       FROM check_ins c JOIN drinks d ON d.id=c.drink_id
+                       WHERE c.business_id=? AND c.status='RATED'
+                       GROUP BY d.id,d.name ORDER BY checkInCount DESC LIMIT 10""",
+                    (business_id,),
+                )
+                return self.respond({**totals, "topDrinks": top})
+            if action == "sponsor" and self.command == "POST":
+                if business["tier"] != "PRO":
+                    raise APIError(402, "Sponsored placements require the PRO tier")
+                body = self.json_body()
+                drink_id = require_text(body, "drinkId")
+                days = body.get("days", 30)
+                if not isinstance(days, int) or not 1 <= days <= 90:
+                    raise APIError(400, "days must be between 1 and 90")
+                if not one(conn, "SELECT id FROM drinks WHERE id=?", (drink_id,)):
+                    raise APIError(404, "Drink not found")
+                placement_id = new_id("spo")
+                ends_at = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+                conn.execute(
+                    """INSERT INTO sponsored_placements(id,business_id,drink_id,ends_at)
+                       VALUES(?,?,?,?)""",
+                    (placement_id, business_id, drink_id, ends_at),
+                )
+                return self.respond({"id": placement_id}, 201)
+        raise APIError(404, "Not found")
+
+
+def run(host: str | None = None, port: int = PORT) -> None:
+    host = host or os.environ.get("HOST", "0.0.0.0")
+    init_db()
+    server = ThreadingHTTPServer((host, port), PourLogHandler)
+    print(f"PourLog API listening on http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down.")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    run()

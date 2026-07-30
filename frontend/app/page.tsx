@@ -1,0 +1,776 @@
+"use client";
+
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+
+type User = {
+  id: string;
+  username: string;
+  email?: string;
+  displayName: string;
+};
+
+type Drink = {
+  id: string;
+  name: string;
+  brand?: string;
+  category: string;
+  region?: string;
+  avgRating: number;
+  ratingsCount: number;
+  sponsored?: boolean;
+  sponsorName?: string;
+  friendsAvgRating?: number | null;
+  friendsWhoRated?: { displayName: string; rating: number }[];
+};
+
+type FeedItem = {
+  id: string;
+  displayName: string;
+  username: string;
+  drinkName: string;
+  category: string;
+  rating: number;
+  note?: string;
+  photoUrl?: string;
+  createdAt: string;
+  reactionCount: number;
+  commentCount: number;
+};
+
+type Friend = { id: string; username: string; displayName: string };
+type Incoming = {
+  friendship_id: string;
+  username: string;
+  display_name: string;
+};
+
+const DEFAULT_API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:4000";
+const CATEGORY_LABELS: Record<string, string> = {
+  BEER: "Õlu",
+  WINE: "Vein",
+  SPIRIT: "Kange",
+  COCKTAIL: "Kokteil",
+  OTHER: "Muu",
+};
+
+function Stars({ value, compact = false }: { value: number; compact?: boolean }) {
+  return (
+    <span className={`stars ${compact ? "compact" : ""}`} aria-label={`${value} punkti viiest`}>
+      <strong>{Number(value).toFixed(1)}</strong>
+      <span>★</span>
+    </span>
+  );
+}
+
+function timeAgo(value: string) {
+  const seconds = Math.max(1, Math.floor((Date.now() - new Date(value).getTime()) / 1000));
+  if (seconds < 60) return "praegu";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min tagasi`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} h tagasi`;
+  return `${Math.floor(seconds / 86400)} p tagasi`;
+}
+
+export default function Home() {
+  const [apiBase, setApiBase] = useState(DEFAULT_API);
+  const [token, setToken] = useState("");
+  const [user, setUser] = useState<User | null>(null);
+  const [tab, setTab] = useState("feed");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
+
+  const api = useCallback(
+    async <T,>(path: string, options: RequestInit = {}): Promise<T> => {
+      const response = await fetch(`${apiBase}${path}`, {
+        ...options,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(options.headers || {}),
+        },
+      });
+      const payload = response.status === 204 ? null : await response.json();
+      if (!response.ok) throw new Error(payload?.error || "Midagi läks valesti");
+      return payload as T;
+    },
+    [apiBase, token],
+  );
+
+  useEffect(() => {
+    const savedApi = localStorage.getItem("pourlog-api") || DEFAULT_API;
+    const savedToken = localStorage.getItem("pourlog-token") || "";
+    setApiBase(savedApi);
+    setToken(savedToken);
+    const captureInstall = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event);
+    };
+    window.addEventListener("beforeinstallprompt", captureInstall);
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
+    return () => window.removeEventListener("beforeinstallprompt", captureInstall);
+  }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    api<User>("/me")
+      .then(setUser)
+      .catch(() => {
+        localStorage.removeItem("pourlog-token");
+        setToken("");
+      });
+  }, [token, api]);
+
+  function saveSession(nextToken: string, nextUser: User) {
+    localStorage.setItem("pourlog-token", nextToken);
+    localStorage.setItem("pourlog-api", apiBase);
+    setToken(nextToken);
+    setUser(nextUser);
+  }
+
+  function logout() {
+    localStorage.removeItem("pourlog-token");
+    setToken("");
+    setUser(null);
+  }
+
+  async function installApp() {
+    if (!installPrompt) {
+      setNotice("Ava brauseri menüü ja vali „Installi rakendus” või „Lisa avakuvale”.");
+      return;
+    }
+    await (installPrompt as Event & { prompt: () => Promise<void> }).prompt();
+    setInstallPrompt(null);
+  }
+
+  if (!token || !user) {
+    return (
+      <AuthScreen
+        apiBase={apiBase}
+        setApiBase={(value) => {
+          setApiBase(value.replace(/\/$/, ""));
+          localStorage.setItem("pourlog-api", value.replace(/\/$/, ""));
+        }}
+        api={api}
+        onAuthenticated={saveSession}
+      />
+    );
+  }
+
+  return (
+    <main className="app-shell">
+      <header className="topbar">
+        <button className="wordmark" onClick={() => setTab("feed")} aria-label="PourLog avaleht">
+          Pour<span>Log</span>
+        </button>
+        <div className="header-actions">
+          <button className="install-button" onClick={installApp}>
+            Paigalda äpp
+          </button>
+          <button className="avatar" onClick={() => setTab("profile")} aria-label="Ava profiil">
+            {user.displayName.slice(0, 1).toUpperCase()}
+          </button>
+        </div>
+      </header>
+
+      {(notice || error) && (
+        <div className={`toast ${error ? "error" : ""}`}>
+          <span>{error || notice}</span>
+          <button onClick={() => { setNotice(""); setError(""); }}>×</button>
+        </div>
+      )}
+
+      <section className="content">
+        {tab === "feed" && <Feed api={api} user={user} onLog={() => setTab("log")} />}
+        {tab === "log" && (
+          <LogDrink
+            api={api}
+            onSuccess={(message) => {
+              setNotice(message);
+              setError("");
+              setTab("feed");
+            }}
+            onError={setError}
+          />
+        )}
+        {tab === "store" && <Store api={api} />}
+        {tab === "friends" && <Friends api={api} onError={setError} />}
+        {tab === "profile" && (
+          <Profile
+            user={user}
+            apiBase={apiBase}
+            onApiChange={(value) => {
+              const clean = value.replace(/\/$/, "");
+              localStorage.setItem("pourlog-api", clean);
+              setApiBase(clean);
+              setNotice("API aadress salvestatud");
+            }}
+            onInstall={installApp}
+            onLogout={logout}
+          />
+        )}
+      </section>
+
+      <nav className="bottom-nav" aria-label="Põhinavigatsioon">
+        {[
+          ["feed", "⌂", "Voog"],
+          ["store", "⌕", "Avasta"],
+          ["log", "+", "Logi"],
+          ["friends", "◎", "Sõbrad"],
+          ["profile", "◌", "Mina"],
+        ].map(([id, icon, label]) => (
+          <button key={id} className={tab === id ? "active" : ""} onClick={() => setTab(id)}>
+            <span className={id === "log" ? "log-icon" : ""}>{icon}</span>
+            <small>{label}</small>
+          </button>
+        ))}
+      </nav>
+    </main>
+  );
+}
+
+function AuthScreen({
+  apiBase,
+  setApiBase,
+  api,
+  onAuthenticated,
+}: {
+  apiBase: string;
+  setApiBase: (value: string) => void;
+  api: <T,>(path: string, options?: RequestInit) => Promise<T>;
+  onAuthenticated: (token: string, user: User) => void;
+}) {
+  const [mode, setMode] = useState<"login" | "register">("login");
+  const [form, setForm] = useState({
+    username: "",
+    email: "",
+    password: "",
+    displayName: "",
+  });
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api<{ token: string; user: User }>(`/auth/${mode}`, {
+        method: "POST",
+        body: JSON.stringify(
+          mode === "login"
+            ? { username: form.username, password: form.password }
+            : form,
+        ),
+      });
+      onAuthenticated(result.token, result.user);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Sisselogimine ebaõnnestus");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="auth-page">
+      <section className="auth-brand">
+        <div className="bottle-mark"><span>PL</span></div>
+        <p className="eyebrow">SINU MAITSE. SINU INIMESED.</p>
+        <h1>Jäta iga hea<br />valamine meelde.</h1>
+        <p className="auth-intro">
+          Hinda jooke, vaata sõprade lemmikuid ja leia poeriiulilt midagi päriselt head.
+        </p>
+        <div className="auth-stats">
+          <div><strong>5.0</strong><span>täpne hinnang</span></div>
+          <div><strong>∞</strong><span>häid avastusi</span></div>
+        </div>
+      </section>
+
+      <section className="auth-panel">
+        <div className="auth-logo">Pour<span>Log</span></div>
+        <div className="segmented">
+          <button className={mode === "login" ? "active" : ""} onClick={() => setMode("login")}>
+            Logi sisse
+          </button>
+          <button className={mode === "register" ? "active" : ""} onClick={() => setMode("register")}>
+            Loo konto
+          </button>
+        </div>
+        <form onSubmit={submit}>
+          {mode === "register" && (
+            <>
+              <label>
+                Nimi
+                <input
+                  required
+                  value={form.displayName}
+                  onChange={(e) => setForm({ ...form, displayName: e.target.value })}
+                  placeholder="Kuidas sõbrad sind näevad?"
+                />
+              </label>
+              <label>
+                E-post
+                <input
+                  required
+                  type="email"
+                  value={form.email}
+                  onChange={(e) => setForm({ ...form, email: e.target.value })}
+                  placeholder="sina@email.ee"
+                />
+              </label>
+            </>
+          )}
+          <label>
+            Kasutajanimi
+            <input
+              required
+              minLength={mode === "register" ? 3 : 1}
+              value={form.username}
+              onChange={(e) => setForm({ ...form, username: e.target.value })}
+              placeholder="kasutajanimi"
+            />
+          </label>
+          <label>
+            Parool
+            <input
+              required
+              minLength={mode === "register" ? 8 : 1}
+              type="password"
+              value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value })}
+              placeholder="vähemalt 8 märki"
+            />
+          </label>
+          {error && <p className="form-error">{error}</p>}
+          <button className="primary-button" disabled={busy}>
+            {busy ? "Ühendan…" : mode === "login" ? "Sisene PourLogi" : "Alusta logimist"}
+          </button>
+        </form>
+        <button className="settings-link" onClick={() => setShowSettings(!showSettings)}>
+          {showSettings ? "Peida API seaded" : "API ühenduse seaded"}
+        </button>
+        {showSettings && (
+          <label className="api-setting">
+            API aadress
+            <input value={apiBase} onChange={(e) => setApiBase(e.target.value)} />
+            <small>Arvutis tavaliselt http://127.0.0.1:4000</small>
+          </label>
+        )}
+      </section>
+    </main>
+  );
+}
+
+function Feed({
+  api,
+  user,
+  onLog,
+}: {
+  api: <T,>(path: string, options?: RequestInit) => Promise<T>;
+  user: User;
+  onLog: () => void;
+}) {
+  const [items, setItems] = useState<FeedItem[] | null>(null);
+  const [leaderboard, setLeaderboard] = useState<{ displayName: string; checkInCount: number }[]>([]);
+
+  const load = useCallback(() => {
+    Promise.all([
+      api<FeedItem[]>("/feed"),
+      api<{ displayName: string; checkInCount: number }[]>("/leaderboard"),
+    ]).then(([feed, leaders]) => {
+      setItems(feed);
+      setLeaderboard(leaders);
+    });
+  }, [api]);
+
+  useEffect(load, [load]);
+
+  return (
+    <div className="page-grid">
+      <div>
+        <div className="welcome-row">
+          <div>
+            <p className="eyebrow">TERE, {user.displayName.toUpperCase()}</p>
+            <h2>Mis täna klaasis?</h2>
+          </div>
+          <button className="round-add" onClick={onLog}>+</button>
+        </div>
+
+        {items === null && <div className="empty-card">Laen sinu voogu…</div>}
+        {items?.length === 0 && (
+          <div className="empty-card hero-empty">
+            <span className="big-mark">PL</span>
+            <h3>Sinu esimene pour ootab.</h3>
+            <p>Lisa jook ja anna sellele aus hinnang. Siia tekib sinu ja sõprade maitsevoog.</p>
+            <button className="primary-button compact-button" onClick={onLog}>Logi esimene jook</button>
+          </div>
+        )}
+        <div className="feed-list">
+          {items?.map((item) => (
+            <article className="feed-card" key={item.id}>
+              <div className="feed-person">
+                <div className="mini-avatar">{item.displayName.slice(0, 1)}</div>
+                <div>
+                  <strong>{item.displayName}</strong>
+                  <span>@{item.username} · {timeAgo(item.createdAt)}</span>
+                </div>
+                <span className="category-tag">{CATEGORY_LABELS[item.category] || item.category}</span>
+              </div>
+              {item.photoUrl && <img src={item.photoUrl} alt={`${item.drinkName} foto`} />}
+              <div className="feed-body">
+                <div className="drink-title-row">
+                  <h3>{item.drinkName}</h3>
+                  <Stars value={item.rating} />
+                </div>
+                {item.note && <p>“{item.note}”</p>}
+                <div className="social-row">
+                  <button>♡ {item.reactionCount || ""}</button>
+                  <button>Vasta {item.commentCount || ""}</button>
+                </div>
+              </div>
+            </article>
+          ))}
+        </div>
+      </div>
+
+      <aside className="side-card">
+        <p className="eyebrow">SINU RING</p>
+        <h3>Top logijad</h3>
+        {leaderboard.map((row, index) => (
+          <div className="leader-row" key={`${row.displayName}-${index}`}>
+            <span>{String(index + 1).padStart(2, "0")}</span>
+            <strong>{row.displayName}</strong>
+            <em>{row.checkInCount} pouri</em>
+          </div>
+        ))}
+        {!leaderboard.length && <p className="muted">Lisa sõpru, et näha ühist edetabelit.</p>}
+      </aside>
+    </div>
+  );
+}
+
+function LogDrink({
+  api,
+  onSuccess,
+  onError,
+}: {
+  api: <T,>(path: string, options?: RequestInit) => Promise<T>;
+  onSuccess: (message: string) => void;
+  onError: (message: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<Drink[]>([]);
+  const [selected, setSelected] = useState<Drink | null>(null);
+  const [category, setCategory] = useState("BEER");
+  const [rating, setRating] = useState(4);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function search(value: string) {
+    setQuery(value);
+    setSelected(null);
+    if (value.trim().length < 2) return setResults([]);
+    try {
+      setResults(await api<Drink[]>(`/drinks/search?q=${encodeURIComponent(value)}`));
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Otsing ebaõnnestus");
+    }
+  }
+
+  async function createDrink() {
+    const created = await api<{ id: string }>("/drinks", {
+      method: "POST",
+      body: JSON.stringify({ name: query.trim(), category }),
+    });
+    setSelected({
+      id: created.id,
+      name: query.trim(),
+      category,
+      avgRating: 0,
+      ratingsCount: 0,
+    });
+    setResults([]);
+  }
+
+  async function submit() {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      await api("/checkins", {
+        method: "POST",
+        body: JSON.stringify({
+          drinkId: selected.id,
+          rating,
+          note: note.trim() || undefined,
+        }),
+      });
+      onSuccess(`${selected.name} on logitud. Mõnus!`);
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Logimine ebaõnnestus");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="narrow-page">
+      <p className="eyebrow">UUS SISSEKANNE</p>
+      <h2>Logi üks hea pour.</h2>
+      <p className="page-lead">Otsi joogikataloogist või lisa midagi täiesti uut.</p>
+
+      {!selected ? (
+        <div className="search-block">
+          <label>
+            Joogi nimi
+            <input
+              autoFocus
+              value={query}
+              onChange={(e) => search(e.target.value)}
+              placeholder="Näiteks Test Lager"
+            />
+          </label>
+          {!!results.length && (
+            <div className="result-menu">
+              {results.map((drink) => (
+                <button key={drink.id} onClick={() => setSelected(drink)}>
+                  <span>
+                    <strong>{drink.name}</strong>
+                    <small>{drink.brand || CATEGORY_LABELS[drink.category]}</small>
+                  </span>
+                  {drink.avgRating > 0 && <Stars value={drink.avgRating} compact />}
+                </button>
+              ))}
+            </div>
+          )}
+          {query.trim().length >= 2 && (
+            <div className="create-new">
+              <span>Ei leidnud õiget?</span>
+              <div className="category-picker">
+                {Object.entries(CATEGORY_LABELS).map(([key, label]) => (
+                  <button
+                    key={key}
+                    className={category === key ? "active" : ""}
+                    onClick={() => setCategory(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button className="outline-button" onClick={createDrink}>
+                Lisa “{query.trim()}” kataloogi
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="selected-drink">
+          <div>
+            <span>{CATEGORY_LABELS[selected.category]}</span>
+            <h3>{selected.name}</h3>
+            <p>{selected.brand || "Sinu uus avastus"}</p>
+          </div>
+          <button onClick={() => setSelected(null)}>Muuda</button>
+        </div>
+      )}
+
+      {selected && (
+        <div className="rating-panel">
+          <div className="rating-number">{rating.toFixed(1)}</div>
+          <p>Kui hea see oli?</p>
+          <input
+            className="rating-range"
+            type="range"
+            min="1"
+            max="5"
+            step="0.5"
+            value={rating}
+            onChange={(e) => setRating(Number(e.target.value))}
+          />
+          <div className="range-labels"><span>Ei kordaks</span><span>Uus lemmik</span></div>
+          <label>
+            Maitsemärge <small>(vabatahtlik)</small>
+            <textarea
+              rows={4}
+              maxLength={500}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Mis jäi meelde?"
+            />
+          </label>
+          <button className="primary-button" disabled={busy} onClick={submit}>
+            {busy ? "Salvestan…" : "Salvesta pour"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Store({ api }: { api: <T,>(path: string, options?: RequestInit) => Promise<T> }) {
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const [results, setResults] = useState<Drink[] | null>(null);
+
+  const search = useCallback(async (value: string, selectedCategory: string) => {
+    setQuery(value);
+    setCategory(selectedCategory);
+    if (value.trim().length < 2) return setResults(null);
+    const params = new URLSearchParams({ q: value });
+    if (selectedCategory) params.set("category", selectedCategory);
+    setResults(await api<Drink[]>(`/drinks/search?${params}`));
+  }, [api]);
+
+  return (
+    <div className="wide-page">
+      <p className="eyebrow">POERIIULI SPIKKER</p>
+      <h2>Vali targemini.</h2>
+      <p className="page-lead">Vaata kogukonna ja oma sõprade hinnanguid kõrvuti.</p>
+      <div className="store-search">
+        <input value={query} onChange={(e) => search(e.target.value, category)} placeholder="Otsi veini, õlut, kokteili…" />
+        <div className="category-picker">
+          <button className={!category ? "active" : ""} onClick={() => search(query, "")}>Kõik</button>
+          {Object.entries(CATEGORY_LABELS).map(([key, label]) => (
+            <button key={key} className={category === key ? "active" : ""} onClick={() => search(query, key)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {results?.length === 0 && <div className="empty-card">Seda jooki pole veel kataloogis.</div>}
+      <div className="drink-grid">
+        {results?.map((drink) => (
+          <article className="drink-card" key={drink.id}>
+            <div className="drink-card-top">
+              <span className="category-tag">{CATEGORY_LABELS[drink.category]}</span>
+              {drink.sponsored && <span className="sponsored">SOOVITATUD</span>}
+            </div>
+            <h3>{drink.name}</h3>
+            <p>{drink.brand || "Sõltumatu leid"}{drink.region ? ` · ${drink.region}` : ""}</p>
+            <div className="score-row">
+              <div><Stars value={drink.avgRating || 0} /><small>{drink.ratingsCount} hinnangut</small></div>
+              {drink.friendsAvgRating != null && (
+                <div className="friend-score"><strong>{drink.friendsAvgRating.toFixed(1)}</strong><small>sõprade keskmine</small></div>
+              )}
+            </div>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Friends({
+  api,
+  onError,
+}: {
+  api: <T,>(path: string, options?: RequestInit) => Promise<T>;
+  onError: (message: string) => void;
+}) {
+  const [friends, setFriends] = useState<Friend[]>([]);
+  const [incoming, setIncoming] = useState<Incoming[]>([]);
+  const [username, setUsername] = useState("");
+  const [status, setStatus] = useState("");
+
+  const load = useCallback(async () => {
+    const [friendRows, requests] = await Promise.all([
+      api<Friend[]>("/friends"),
+      api<Incoming[]>("/friends/requests/incoming"),
+    ]);
+    setFriends(friendRows);
+    setIncoming(requests);
+  }, [api]);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function send(event: FormEvent) {
+    event.preventDefault();
+    try {
+      const result = await api<{ status: string }>("/friends/requests", {
+        method: "POST",
+        body: JSON.stringify({ username }),
+      });
+      setStatus(result.status === "ACCEPTED" ? "Olete nüüd sõbrad!" : "Sõbrakutse saadetud.");
+      setUsername("");
+      load();
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Kutse saatmine ebaõnnestus");
+    }
+  }
+
+  async function respond(id: string, action: "accept" | "decline") {
+    await api(`/friends/requests/${id}/${action}`, { method: "POST" });
+    load();
+  }
+
+  return (
+    <div className="narrow-page">
+      <p className="eyebrow">SINU INIMESED</p>
+      <h2>Maitse on parem koos.</h2>
+      <p className="page-lead">Lisa sõber kasutajanime järgi ja näe tema hinnanguid oma voos.</p>
+      <form className="friend-search" onSubmit={send}>
+        <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="@kasutajanimi" />
+        <button className="primary-button">Lisa</button>
+      </form>
+      {status && <p className="success-note">{status}</p>}
+      {!!incoming.length && (
+        <section className="friend-section">
+          <p className="eyebrow">OOTAVAD KUTSED</p>
+          {incoming.map((request) => (
+            <div className="friend-item" key={request.friendship_id}>
+              <div className="mini-avatar">{request.display_name.slice(0, 1)}</div>
+              <div><strong>{request.display_name}</strong><span>@{request.username}</span></div>
+              <div className="request-actions">
+                <button onClick={() => respond(request.friendship_id, "accept")}>Võta vastu</button>
+                <button onClick={() => respond(request.friendship_id, "decline")}>Ei</button>
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+      <section className="friend-section">
+        <p className="eyebrow">SINU RING · {friends.length}</p>
+        {!friends.length && <div className="empty-card">Sõpru pole veel lisatud.</div>}
+        {friends.map((friend) => (
+          <div className="friend-item" key={friend.id}>
+            <div className="mini-avatar">{friend.displayName.slice(0, 1)}</div>
+            <div><strong>{friend.displayName}</strong><span>@{friend.username}</span></div>
+          </div>
+        ))}
+      </section>
+    </div>
+  );
+}
+
+function Profile({
+  user,
+  apiBase,
+  onApiChange,
+  onInstall,
+  onLogout,
+}: {
+  user: User;
+  apiBase: string;
+  onApiChange: (value: string) => void;
+  onInstall: () => void;
+  onLogout: () => void;
+}) {
+  const [value, setValue] = useState(apiBase);
+  return (
+    <div className="narrow-page">
+      <div className="profile-head">
+        <div className="profile-avatar">{user.displayName.slice(0, 1)}</div>
+        <div><p className="eyebrow">SINU PROFIIL</p><h2>{user.displayName}</h2><span>@{user.username}</span></div>
+      </div>
+      <div className="settings-card">
+        <h3>Rakendus</h3>
+        <button className="settings-row" onClick={onInstall}><span>Paigalda PourLog äpina</span><strong>→</strong></button>
+        <label className="settings-field">
+          API aadress
+          <input value={value} onChange={(e) => setValue(e.target.value)} />
+          <button className="outline-button" onClick={() => onApiChange(value)}>Salvesta aadress</button>
+        </label>
+        <button className="settings-row danger" onClick={onLogout}><span>Logi välja</span><strong>→</strong></button>
+      </div>
+    </div>
+  );
+}
