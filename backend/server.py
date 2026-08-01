@@ -209,6 +209,37 @@ def recompute_drink(conn: sqlite3.Connection, drink_id: str) -> None:
     )
 
 
+def add_notification(
+    conn: sqlite3.Connection,
+    recipient_id: str,
+    actor_id: str,
+    kind: str,
+    *,
+    checkin_id: str | None = None,
+    friendship_id: str | None = None,
+) -> None:
+    if recipient_id == actor_id:
+        return
+    if kind == "REACTION":
+        existing = one(
+            conn,
+            """SELECT id FROM notifications
+               WHERE user_id=? AND actor_id=? AND type='REACTION' AND check_in_id=?""",
+            (recipient_id, actor_id, checkin_id),
+        )
+        if existing:
+            conn.execute(
+                "UPDATE notifications SET read_at=NULL, created_at=CURRENT_TIMESTAMP WHERE id=?",
+                (existing["id"],),
+            )
+            return
+    conn.execute(
+        """INSERT INTO notifications(id,user_id,actor_id,type,check_in_id,friendship_id)
+           VALUES(?,?,?,?,?,?)""",
+        (new_id("ntf"), recipient_id, actor_id, kind, checkin_id, friendship_id),
+    )
+
+
 def membership(conn: sqlite3.Connection, business_id: str, user_id: str) -> dict[str, Any]:
     row = one(
         conn,
@@ -309,6 +340,11 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 return self.friend_request(user_id)
             if path == "/friends/requests/incoming" and self.command == "GET":
                 return self.incoming_requests(user_id)
+
+            if path == "/notifications" and self.command == "GET":
+                return self.notifications(user_id)
+            if path == "/notifications/read" and self.command == "PATCH":
+                return self.read_notifications(user_id)
 
             match = re.fullmatch(r"/friends/requests/([^/]+)/(accept|decline)", path)
             if match and self.command == "POST":
@@ -453,9 +489,17 @@ class PourLogHandler(BaseHTTPRequestHandler):
             )
             if existing:
                 return self.respond({"status": existing["status"], "note": "Request already exists"})
+            friendship_id = new_id("frq")
             conn.execute(
                 "INSERT INTO friendships(id,requester_id,addressee_id,status) VALUES(?,?,?,'PENDING')",
-                (new_id("frq"), user_id, target["id"]),
+                (friendship_id, user_id, target["id"]),
+            )
+            add_notification(
+                conn,
+                target["id"],
+                user_id,
+                "FRIEND_REQUEST",
+                friendship_id=friendship_id,
             )
         self.respond({"status": "PENDING"}, 201)
 
@@ -473,7 +517,41 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 "UPDATE friendships SET status=?, responded_at=? WHERE id=?",
                 (status, utc_now(), request_id),
             )
+            if status == "ACCEPTED":
+                add_notification(
+                    conn,
+                    request["requester_id"],
+                    user_id,
+                    "FRIEND_ACCEPTED",
+                    friendship_id=request_id,
+                )
         self.respond({"status": status})
+
+    def notifications(self, user_id: str) -> None:
+        with database() as conn:
+            rows = many(
+                conn,
+                """SELECT n.id,n.type,n.check_in_id checkInId,n.friendship_id friendshipId,
+                          n.created_at createdAt,n.read_at readAt,
+                          u.display_name actorDisplayName,u.username actorUsername,
+                          d.name drinkName
+                   FROM notifications n
+                   JOIN users u ON u.id=n.actor_id
+                   LEFT JOIN check_ins c ON c.id=n.check_in_id
+                   LEFT JOIN drinks d ON d.id=c.drink_id
+                   WHERE n.user_id=?
+                   ORDER BY n.created_at DESC LIMIT 100""",
+                (user_id,),
+            )
+        self.respond(rows)
+
+    def read_notifications(self, user_id: str) -> None:
+        with database() as conn:
+            conn.execute(
+                "UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL",
+                (utc_now(), user_id),
+            )
+        self.respond(status=204)
 
     def incoming_requests(self, user_id: str) -> None:
         with database() as conn:
@@ -742,11 +820,23 @@ class PourLogHandler(BaseHTTPRequestHandler):
                     return self.respond(status=204)
                 if self.command == "POST":
                     emoji = require_text(self.json_body(), "emoji", maximum=8)
+                    checkin = one(
+                        conn,
+                        "SELECT user_id FROM check_ins WHERE id=?",
+                        (checkin_id,),
+                    )
                     conn.execute(
                         """INSERT INTO reactions(id,check_in_id,user_id,emoji) VALUES(?,?,?,?)
                            ON CONFLICT(check_in_id,user_id)
                            DO UPDATE SET emoji=excluded.emoji,created_at=CURRENT_TIMESTAMP""",
                         (new_id("rxn"), checkin_id, user_id, emoji),
+                    )
+                    add_notification(
+                        conn,
+                        checkin["user_id"],
+                        user_id,
+                        "REACTION",
+                        checkin_id=checkin_id,
                     )
                     return self.respond({"checkInId": checkin_id, "emoji": emoji}, 201)
             if kind == "comments":
@@ -763,9 +853,21 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 if self.command == "POST":
                     text = require_text(self.json_body(), "body", maximum=500)
                     comment_id = new_id("cmt")
+                    checkin = one(
+                        conn,
+                        "SELECT user_id FROM check_ins WHERE id=?",
+                        (checkin_id,),
+                    )
                     conn.execute(
                         "INSERT INTO comments(id,check_in_id,user_id,body) VALUES(?,?,?,?)",
                         (comment_id, checkin_id, user_id, text),
+                    )
+                    add_notification(
+                        conn,
+                        checkin["user_id"],
+                        user_id,
+                        "COMMENT",
+                        checkin_id=checkin_id,
                     )
                     return self.respond({"id": comment_id}, 201)
         raise APIError(404, "Not found")

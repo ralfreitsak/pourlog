@@ -63,6 +63,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 
 .wordmark span, .auth-logo span { color: var(--amber-dark); }
 .header-actions { display: flex; gap: 12px; align-items: center; }
+.notification-button { position: relative; width: 43px; height: 43px; border: 1px solid var(--line); border-radius: 50%; background: #fffdf8; cursor: pointer; font-size: 18px; }
+.notification-button.active { border-color: var(--amber); background: rgba(241, 166, 27, .13); }
+.notification-button strong { position: absolute; top: -5px; right: -5px; display: grid; place-items: center; min-width: 19px; height: 19px; padding: 0 5px; border: 2px solid #fffdf8; border-radius: 99px; background: #b63b2e; color: white; font: 800 10px sans-serif; }
 .install-button {
   border: 1px solid var(--line);
   border-radius: 99px;
@@ -225,6 +228,17 @@ h3 { letter-spacing: -0.4px; }
 .comments-panel input { min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: #fffdf8; padding: 11px 12px; font: inherit; }
 .comments-panel form button { border: 0; border-radius: 12px; padding: 0 15px; background: var(--amber); color: var(--ink); font-weight: 900; cursor: pointer; }
 .comments-panel form button:disabled { opacity: .5; cursor: default; }
+
+.notifications-page { width: min(760px, 100%); margin: 0 auto; }
+.page-heading { margin-bottom: 24px; }
+.notification-list { display: grid; gap: 10px; }
+.notification-card { width: 100%; display: grid; grid-template-columns: auto 1fr auto; gap: 13px; align-items: center; padding: 16px; border: 1px solid var(--line); border-radius: 17px; background: rgba(255, 253, 248, .75); color: var(--ink); font: inherit; text-align: left; cursor: default; }
+.notification-card.unread { border-color: rgba(241, 166, 27, .65); background: rgba(241, 166, 27, .09); }
+.notification-avatar { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 50%; background: var(--ink); color: var(--cream); font-weight: 900; text-transform: uppercase; }
+.notification-copy { display: flex; min-width: 0; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.4; }
+.notification-copy small { color: var(--muted); }
+.unread-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--amber); }
+.notification-empty-icon { display: block; margin-bottom: 12px; font-size: 35px; }
 
 .stars { color: var(--amber-dark); white-space: nowrap; display: inline-flex; gap: 4px; align-items: center; }
 .stars strong { font: 800 22px Georgia, serif; }

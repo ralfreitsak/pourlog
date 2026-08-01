@@ -86,6 +86,17 @@ CREATE TABLE IF NOT EXISTS comments (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  actor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  type TEXT NOT NULL,
+  check_in_id TEXT REFERENCES check_ins(id) ON DELETE CASCADE,
+  friendship_id TEXT REFERENCES friendships(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  read_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
   user_a_id TEXT NOT NULL REFERENCES users(id),
@@ -127,3 +138,4 @@ CREATE INDEX IF NOT EXISTS idx_checkins_user ON check_ins(user_id, created_at DE
 CREATE INDEX IF NOT EXISTS idx_checkins_drink ON check_ins(drink_id);
 CREATE INDEX IF NOT EXISTS idx_drinks_name ON drinks(name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read_at, created_at DESC);

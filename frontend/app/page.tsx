@@ -39,6 +39,16 @@ type FeedItem = {
 
 type Reaction = { emoji: string; displayName: string };
 type Comment = { id: string; body: string; createdAt: string; displayName: string };
+type NotificationItem = {
+  id: string;
+  type: "REACTION" | "COMMENT" | "FRIEND_REQUEST" | "FRIEND_ACCEPTED";
+  checkInId?: string;
+  createdAt: string;
+  readAt?: string;
+  actorDisplayName: string;
+  actorUsername: string;
+  drinkName?: string;
+};
 
 type Friend = { id: string; username: string; displayName: string };
 type Incoming = {
@@ -85,6 +95,7 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
+  const [notificationCount, setNotificationCount] = useState(0);
 
   const api = useCallback(
     async <T,>(path: string, options: RequestInit = {}): Promise<T> => {
@@ -127,6 +138,18 @@ export default function Home() {
       });
   }, [token, api]);
 
+  useEffect(() => {
+    if (!user) return;
+    const refresh = () => {
+      api<NotificationItem[]>("/notifications")
+        .then((rows) => setNotificationCount(rows.filter((row) => !row.readAt).length))
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    return () => window.clearInterval(timer);
+  }, [user, api]);
+
   function saveSession(nextToken: string, nextUser: User) {
     localStorage.setItem("pourlog-token", nextToken);
     localStorage.setItem("pourlog-api", apiBase);
@@ -148,6 +171,9 @@ export default function Home() {
     await (installPrompt as Event & { prompt: () => Promise<void> }).prompt();
     setInstallPrompt(null);
   }
+
+  const markNotificationsRead = useCallback(() => setNotificationCount(0), []);
+  const openFriends = useCallback(() => setTab("friends"), []);
 
   if (!token || !user) {
     return (
@@ -172,6 +198,14 @@ export default function Home() {
         <div className="header-actions">
           <button className="install-button" onClick={installApp}>
             Paigalda äpp
+          </button>
+          <button
+            className={`notification-button ${tab === "notifications" ? "active" : ""}`}
+            onClick={() => setTab("notifications")}
+            aria-label={`Teavitused${notificationCount ? `, ${notificationCount} lugemata` : ""}`}
+          >
+            <span aria-hidden="true">🔔</span>
+            {notificationCount > 0 && <strong>{notificationCount > 99 ? "99+" : notificationCount}</strong>}
           </button>
           <button className="avatar" onClick={() => setTab("profile")} aria-label="Ava profiil">
             {user.displayName.slice(0, 1).toUpperCase()}
@@ -203,6 +237,13 @@ export default function Home() {
         )}
         {tab === "store" && <Store api={api} />}
         {tab === "friends" && <Friends api={api} onError={setError} />}
+        {tab === "notifications" && (
+          <Notifications
+            api={api}
+            onRead={markNotificationsRead}
+            onOpenFriends={openFriends}
+          />
+        )}
         {tab === "profile" && (
           <Profile
             user={user}
@@ -234,6 +275,75 @@ export default function Home() {
         ))}
       </nav>
     </main>
+  );
+}
+
+function Notifications({
+  api,
+  onRead,
+  onOpenFriends,
+}: {
+  api: <T,>(path: string, options?: RequestInit) => Promise<T>;
+  onRead: () => void;
+  onOpenFriends: () => void;
+}) {
+  const [items, setItems] = useState<NotificationItem[] | null>(null);
+
+  useEffect(() => {
+    api<NotificationItem[]>("/notifications")
+      .then(async (rows) => {
+        setItems(rows);
+        if (rows.some((row) => !row.readAt)) {
+          await api("/notifications/read", { method: "PATCH" });
+          setItems(rows.map((row) => ({ ...row, readAt: row.readAt || new Date().toISOString() })));
+          onRead();
+        }
+      })
+      .catch(() => setItems([]));
+  }, [api, onRead]);
+
+  function message(item: NotificationItem) {
+    if (item.type === "REACTION") {
+      return `pani sinu ${item.drinkName || "joogi"} postitusele südame.`;
+    }
+    if (item.type === "COMMENT") {
+      return `vastas sinu ${item.drinkName || "joogi"} postitusele.`;
+    }
+    if (item.type === "FRIEND_REQUEST") return "saatis sulle sõbrakutse.";
+    return "võttis sinu sõbrakutse vastu.";
+  }
+
+  return (
+    <div className="notifications-page">
+      <div className="page-heading">
+        <p className="eyebrow">SINU UUDISED</p>
+        <h2>Teavitused</h2>
+      </div>
+      {items === null && <div className="empty-card">Laen teavitusi…</div>}
+      {items?.length === 0 && (
+        <div className="empty-card hero-empty">
+          <span className="notification-empty-icon">🔔</span>
+          <h3>Praegu on siin vaikne.</h3>
+          <p>Uued südamed, kommentaarid ja sõbrakutsed ilmuvad siia.</p>
+        </div>
+      )}
+      <div className="notification-list">
+        {items?.map((item) => (
+          <button
+            className={`notification-card ${item.readAt ? "" : "unread"}`}
+            key={item.id}
+            onClick={item.type.includes("FRIEND") ? onOpenFriends : undefined}
+          >
+            <span className="notification-avatar">{item.actorDisplayName.slice(0, 1)}</span>
+            <span className="notification-copy">
+              <span><strong>{item.actorDisplayName}</strong> {message(item)}</span>
+              <small>@{item.actorUsername} · {timeAgo(item.createdAt)}</small>
+            </span>
+            {!item.readAt && <span className="unread-dot" aria-label="Lugemata" />}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 
