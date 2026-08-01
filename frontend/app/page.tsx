@@ -63,7 +63,11 @@ function Stars({ value, compact = false }: { value: number; compact?: boolean })
 }
 
 function timeAgo(value: string) {
-  const seconds = Math.max(1, Math.floor((Date.now() - new Date(value).getTime()) / 1000));
+  // SQLite's CURRENT_TIMESTAMP is UTC but omits the timezone suffix.
+  // Mark those values as UTC so every browser can use its own local timezone.
+  const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value);
+  const normalized = hasTimezone ? value : `${value.replace(" ", "T")}Z`;
+  const seconds = Math.max(1, Math.floor((Date.now() - new Date(normalized).getTime()) / 1000));
   if (seconds < 60) return "praegu";
   if (seconds < 3600) return `${Math.floor(seconds / 60)} min tagasi`;
   if (seconds < 86400) return `${Math.floor(seconds / 3600)} h tagasi`;
