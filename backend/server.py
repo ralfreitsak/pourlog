@@ -91,10 +91,13 @@ def init_db() -> None:
         user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
         if "email_verified_at" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN email_verified_at TEXT")
-            conn.execute(
-                "UPDATE users SET email_verified_at=? WHERE email_verified_at IS NULL",
-                (utc_now(),),
-            )
+        migration_name = "require_existing_email_verification_20260801"
+        migration = conn.execute(
+            "SELECT name FROM app_migrations WHERE name=?", (migration_name,)
+        ).fetchone()
+        if not migration:
+            conn.execute("UPDATE users SET email_verified_at=NULL")
+            conn.execute("INSERT INTO app_migrations(name) VALUES(?)", (migration_name,))
         conn.commit()
     finally:
         conn.close()
