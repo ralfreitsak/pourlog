@@ -213,6 +213,18 @@ h3 { letter-spacing: -0.4px; }
 .feed-body p { color: #55554f; line-height: 1.55; font-size: 14px; }
 .social-row { display: flex; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
 .social-row button { background: none; border: 0; font-size: 12px; font-weight: 800; cursor: pointer; padding: 5px 10px 5px 0; }
+.social-row button:hover, .social-row button.active { color: var(--amber-dark); }
+.social-row button.liked { color: #b63b2e; }
+.social-row button:disabled { cursor: wait; opacity: .55; }
+.comments-panel { margin-top: 12px; padding-top: 13px; border-top: 1px solid var(--line); }
+.comment { display: grid; grid-template-columns: auto 1fr; gap: 8px; padding: 7px 0; font-size: 13px; }
+.comment strong { color: var(--ink); }
+.comment span { color: #55554f; overflow-wrap: anywhere; }
+.comments-panel .no-comments { margin-bottom: 10px; font-size: 12px; color: var(--muted); }
+.comments-panel form { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 8px; }
+.comments-panel input { min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: #fffdf8; padding: 11px 12px; font: inherit; }
+.comments-panel form button { border: 0; border-radius: 12px; padding: 0 15px; background: var(--amber); color: var(--ink); font-weight: 900; cursor: pointer; }
+.comments-panel form button:disabled { opacity: .5; cursor: default; }
 
 .stars { color: var(--amber-dark); white-space: nowrap; display: inline-flex; gap: 4px; align-items: center; }
 .stars strong { font: 800 22px Georgia, serif; }

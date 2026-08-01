@@ -37,6 +37,9 @@ type FeedItem = {
   commentCount: number;
 };
 
+type Reaction = { emoji: string; displayName: string };
+type Comment = { id: string; body: string; createdAt: string; displayName: string };
+
 type Friend = { id: string; username: string; displayName: string };
 type Incoming = {
   friendship_id: string;
@@ -184,7 +187,9 @@ export default function Home() {
       )}
 
       <section className="content">
-        {tab === "feed" && <Feed api={api} user={user} onLog={() => setTab("log")} />}
+        {tab === "feed" && (
+          <Feed api={api} user={user} onLog={() => setTab("log")} onError={setError} />
+        )}
         {tab === "log" && (
           <LogDrink
             api={api}
@@ -369,13 +374,20 @@ function Feed({
   api,
   user,
   onLog,
+  onError,
 }: {
   api: <T,>(path: string, options?: RequestInit) => Promise<T>;
   user: User;
   onLog: () => void;
+  onError: (message: string) => void;
 }) {
   const [items, setItems] = useState<FeedItem[] | null>(null);
   const [leaderboard, setLeaderboard] = useState<{ displayName: string; checkInCount: number }[]>([]);
+  const [openComments, setOpenComments] = useState<string | null>(null);
+  const [comments, setComments] = useState<Record<string, Comment[]>>({});
+  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
+  const [liked, setLiked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState<string | null>(null);
 
   const load = useCallback(() => {
     Promise.all([
@@ -388,6 +400,69 @@ function Feed({
   }, [api]);
 
   useEffect(load, [load]);
+
+  async function like(checkinId: string) {
+    setBusy(`like-${checkinId}`);
+    onError("");
+    try {
+      await api(`/checkins/${checkinId}/reactions`, {
+        method: "POST",
+        body: JSON.stringify({ emoji: "❤️" }),
+      });
+      const reactions = await api<Reaction[]>(`/checkins/${checkinId}/reactions`);
+      setItems((current) =>
+        current?.map((item) =>
+          item.id === checkinId ? { ...item, reactionCount: reactions.length } : item,
+        ) || current,
+      );
+      setLiked((current) => new Set(current).add(checkinId));
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Reaktsiooni lisamine ebaõnnestus");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function toggleComments(checkinId: string) {
+    if (openComments === checkinId) {
+      setOpenComments(null);
+      return;
+    }
+    setOpenComments(checkinId);
+    onError("");
+    try {
+      const rows = await api<Comment[]>(`/checkins/${checkinId}/comments`);
+      setComments((current) => ({ ...current, [checkinId]: rows }));
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Kommentaaride laadimine ebaõnnestus");
+    }
+  }
+
+  async function sendComment(event: FormEvent, checkinId: string) {
+    event.preventDefault();
+    const body = (commentDrafts[checkinId] || "").trim();
+    if (!body) return;
+    setBusy(`comment-${checkinId}`);
+    onError("");
+    try {
+      await api(`/checkins/${checkinId}/comments`, {
+        method: "POST",
+        body: JSON.stringify({ body }),
+      });
+      const rows = await api<Comment[]>(`/checkins/${checkinId}/comments`);
+      setComments((current) => ({ ...current, [checkinId]: rows }));
+      setCommentDrafts((current) => ({ ...current, [checkinId]: "" }));
+      setItems((current) =>
+        current?.map((item) =>
+          item.id === checkinId ? { ...item, commentCount: rows.length } : item,
+        ) || current,
+      );
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Kommentaari saatmine ebaõnnestus");
+    } finally {
+      setBusy(null);
+    }
+  }
 
   return (
     <div className="page-grid">
@@ -428,9 +503,55 @@ function Feed({
                 </div>
                 {item.note && <p>“{item.note}”</p>}
                 <div className="social-row">
-                  <button>♡ {item.reactionCount || ""}</button>
-                  <button>Vasta {item.commentCount || ""}</button>
+                  <button
+                    className={liked.has(item.id) ? "liked" : ""}
+                    disabled={busy === `like-${item.id}`}
+                    onClick={() => like(item.id)}
+                    aria-label={`Pane ${item.displayName} postitusele süda`}
+                  >
+                    {liked.has(item.id) ? "♥" : "♡"} {item.reactionCount || ""}
+                  </button>
+                  <button
+                    className={openComments === item.id ? "active" : ""}
+                    onClick={() => toggleComments(item.id)}
+                    aria-expanded={openComments === item.id}
+                  >
+                    Vasta {item.commentCount || ""}
+                  </button>
                 </div>
+                {openComments === item.id && (
+                  <div className="comments-panel">
+                    {(comments[item.id] || []).map((comment) => (
+                      <div className="comment" key={comment.id}>
+                        <strong>{comment.displayName}</strong>
+                        <span>{comment.body}</span>
+                      </div>
+                    ))}
+                    {(comments[item.id] || []).length === 0 && (
+                      <p className="no-comments">Ole esimene, kes vastab.</p>
+                    )}
+                    <form onSubmit={(event) => sendComment(event, item.id)}>
+                      <input
+                        value={commentDrafts[item.id] || ""}
+                        onChange={(event) =>
+                          setCommentDrafts((current) => ({
+                            ...current,
+                            [item.id]: event.target.value,
+                          }))
+                        }
+                        maxLength={500}
+                        placeholder="Kirjuta vastus…"
+                        aria-label="Kirjuta vastus"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy === `comment-${item.id}` || !(commentDrafts[item.id] || "").trim()}
+                      >
+                        Saada
+                      </button>
+                    </form>
+                  </div>
+                )}
               </div>
             </article>
           ))}
