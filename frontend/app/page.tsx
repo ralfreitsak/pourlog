@@ -99,7 +99,7 @@ function urlBase64ToArrayBuffer(value: string): ArrayBuffer {
 }
 
 export default function Home() {
-  const [apiBase, setApiBase] = useState(DEFAULT_API);
+  const apiBase = DEFAULT_API;
   const [token, setToken] = useState("");
   const [user, setUser] = useState<User | null>(null);
   const [tab, setTab] = useState("feed");
@@ -127,9 +127,8 @@ export default function Home() {
   );
 
   useEffect(() => {
-    const savedApi = localStorage.getItem("pourlog-api") || DEFAULT_API;
     const savedToken = localStorage.getItem("pourlog-token") || "";
-    setApiBase(savedApi);
+    localStorage.removeItem("pourlog-api");
     setToken(savedToken);
     const captureInstall = (event: Event) => {
       event.preventDefault();
@@ -187,7 +186,6 @@ export default function Home() {
 
   function saveSession(nextToken: string, nextUser: User) {
     localStorage.setItem("pourlog-token", nextToken);
-    localStorage.setItem("pourlog-api", apiBase);
     setToken(nextToken);
     setUser(nextUser);
   }
@@ -229,15 +227,7 @@ export default function Home() {
             <button onClick={() => { setNotice(""); setError(""); }}>×</button>
           </div>
         )}
-        <AuthScreen
-          apiBase={apiBase}
-          setApiBase={(value) => {
-            setApiBase(value.replace(/\/$/, ""));
-            localStorage.setItem("pourlog-api", value.replace(/\/$/, ""));
-          }}
-          api={api}
-          onAuthenticated={saveSession}
-        />
+        <AuthScreen api={api} onAuthenticated={saveSession} />
       </>
     );
   }
@@ -309,13 +299,6 @@ export default function Home() {
         {tab === "profile" && (
           <Profile
             user={user}
-            apiBase={apiBase}
-            onApiChange={(value) => {
-              const clean = value.replace(/\/$/, "");
-              localStorage.setItem("pourlog-api", clean);
-              setApiBase(clean);
-              setNotice("API aadress salvestatud");
-            }}
             onInstall={installApp}
             onLogout={logout}
           />
@@ -510,13 +493,9 @@ function Notifications({
 }
 
 function AuthScreen({
-  apiBase,
-  setApiBase,
   api,
   onAuthenticated,
 }: {
-  apiBase: string;
-  setApiBase: (value: string) => void;
   api: <T,>(path: string, options?: RequestInit) => Promise<T>;
   onAuthenticated: (token: string, user: User) => void;
 }) {
@@ -529,7 +508,6 @@ function AuthScreen({
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -627,16 +605,6 @@ function AuthScreen({
             {busy ? "Ühendan…" : mode === "login" ? "Sisene PourLogi" : "Alusta logimist"}
           </button>
         </form>
-        <button className="settings-link" onClick={() => setShowSettings(!showSettings)}>
-          {showSettings ? "Peida API seaded" : "API ühenduse seaded"}
-        </button>
-        {showSettings && (
-          <label className="api-setting">
-            API aadress
-            <input value={apiBase} onChange={(e) => setApiBase(e.target.value)} />
-            <small>Arvutis tavaliselt http://127.0.0.1:4000</small>
-          </label>
-        )}
       </section>
     </main>
   );
@@ -1128,18 +1096,13 @@ function Friends({
 
 function Profile({
   user,
-  apiBase,
-  onApiChange,
   onInstall,
   onLogout,
 }: {
   user: User;
-  apiBase: string;
-  onApiChange: (value: string) => void;
   onInstall: () => void;
   onLogout: () => void;
 }) {
-  const [value, setValue] = useState(apiBase);
   return (
     <div className="narrow-page">
       <div className="profile-head">
@@ -1149,11 +1112,6 @@ function Profile({
       <div className="settings-card">
         <h3>Rakendus</h3>
         <button className="settings-row" onClick={onInstall}><span>Paigalda PourLog äpina</span><strong>→</strong></button>
-        <label className="settings-field">
-          API aadress
-          <input value={value} onChange={(e) => setValue(e.target.value)} />
-          <button className="outline-button" onClick={() => onApiChange(value)}>Salvesta aadress</button>
-        </label>
         <button className="settings-row danger" onClick={onLogout}><span>Logi välja</span><strong>→</strong></button>
       </div>
     </div>

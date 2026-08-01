@@ -55,6 +55,13 @@ VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@pourlog.app")
 APP_URL = os.environ.get("APP_URL", "http://localhost:3000").rstrip("/")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "PourLog <onboarding@resend.dev>")
+APP_ORIGIN_PARTS = urlparse(APP_URL)
+APP_ORIGIN = f"{APP_ORIGIN_PARTS.scheme}://{APP_ORIGIN_PARTS.netloc}"
+ALLOWED_ORIGINS = {
+    origin.strip().rstrip("/")
+    for origin in os.environ.get("CORS_ORIGINS", APP_ORIGIN).split(",")
+    if origin.strip()
+}
 
 DB_LOCK = threading.RLock()
 VAPID_LOCK = threading.Lock()
@@ -211,6 +218,36 @@ def friend_ids(conn: sqlite3.Connection, user_id: str) -> list[str]:
         (user_id, user_id, user_id),
     )
     return [row["friend_id"] for row in rows]
+
+
+def require_checkin_access(
+    conn: sqlite3.Connection, user_id: str, checkin_id: str
+) -> dict[str, Any]:
+    checkin = one(
+        conn,
+        "SELECT id,user_id,visibility,status FROM check_ins WHERE id=?",
+        (checkin_id,),
+    )
+    if not checkin:
+        raise APIError(404, "Checkin not found")
+    if checkin["user_id"] == user_id:
+        return checkin
+    if checkin["status"] != "RATED":
+        raise APIError(404, "Checkin not found")
+    if checkin["visibility"] == "PUBLIC":
+        return checkin
+    if checkin["visibility"] == "FRIENDS":
+        friendship = one(
+            conn,
+            """SELECT id FROM friendships
+               WHERE status='ACCEPTED'
+                 AND ((requester_id=? AND addressee_id=?)
+                   OR (requester_id=? AND addressee_id=?))""",
+            (user_id, checkin["user_id"], checkin["user_id"], user_id),
+        )
+        if friendship:
+            return checkin
+    raise APIError(404, "Checkin not found")
 
 
 def placeholders(values: list[Any]) -> str:
@@ -472,9 +509,18 @@ class PourLogHandler(BaseHTTPRequestHandler):
 
     def _headers(self, content_type: str = "application/json; charset=utf-8") -> None:
         self.send_header("Content-Type", content_type)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = self.headers.get("Origin", "").rstrip("/")
+        if origin in ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
     def respond(self, payload: Any = None, status: int = 200) -> None:
         data = b"" if status == 204 else json.dumps(payload, ensure_ascii=False).encode()
@@ -1051,8 +1097,8 @@ class PourLogHandler(BaseHTTPRequestHandler):
         self.respond({"id": checkin_id, "status": "RATED", "rating": rating})
 
     def get_checkin(self, user_id: str, checkin_id: str) -> None:
-        del user_id
         with database() as conn:
+            require_checkin_access(conn, user_id, checkin_id)
             row = one(
                 conn,
                 """SELECT c.id,c.photo_url photoUrl,c.rating,c.note,c.status,c.visibility,
@@ -1068,8 +1114,7 @@ class PourLogHandler(BaseHTTPRequestHandler):
 
     def social(self, user_id: str, checkin_id: str, kind: str) -> None:
         with database() as conn:
-            if not one(conn, "SELECT id FROM check_ins WHERE id=?", (checkin_id,)):
-                raise APIError(404, "Checkin not found")
+            require_checkin_access(conn, user_id, checkin_id)
             if kind == "reactions":
                 if self.command == "GET":
                     return self.respond(

@@ -1,4 +1,4 @@
-const CACHE = "pourlog-v2";
+const CACHE = "pourlog-v3";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -16,7 +16,14 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
-  if (event.request.method !== "GET" || new URL(event.request.url).pathname.startsWith("/api/")) return;
+  const url = new URL(event.request.url);
+  const cacheableDestinations = new Set(["document", "script", "style", "image", "font", "manifest"]);
+  if (
+    event.request.method !== "GET"
+    || url.origin !== self.location.origin
+    || event.request.headers.has("Authorization")
+    || !cacheableDestinations.has(event.request.destination)
+  ) return;
   event.respondWith(
     fetch(event.request)
       .then((response) => {
