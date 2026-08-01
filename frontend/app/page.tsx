@@ -1,12 +1,13 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type User = {
   id: string;
   username: string;
   email?: string;
   displayName: string;
+  emailVerified?: boolean;
 };
 
 type Drink = {
@@ -106,6 +107,7 @@ export default function Home() {
   const [error, setError] = useState("");
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [notificationCount, setNotificationCount] = useState(0);
+  const verificationHandled = useRef(false);
 
   const api = useCallback(
     async <T,>(path: string, options: RequestInit = {}): Promise<T> => {
@@ -149,6 +151,29 @@ export default function Home() {
   }, [token, api]);
 
   useEffect(() => {
+    if (verificationHandled.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const verificationToken = params.get("verify");
+    if (!verificationToken) return;
+    verificationHandled.current = true;
+    params.delete("verify");
+    const cleanUrl = `${window.location.pathname}${params.size ? `?${params}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", cleanUrl);
+    api<{ verified: boolean; user: User }>("/auth/verify-email", {
+      method: "POST",
+      body: JSON.stringify({ token: verificationToken }),
+    })
+      .then((result) => {
+        setUser((current) => current?.id === result.user.id ? result.user : current);
+        setError("");
+        setNotice("E-post on kinnitatud. Aitäh!");
+      })
+      .catch((caught) => {
+        setError(caught instanceof Error ? caught.message : "E-posti kinnitamine ebaõnnestus");
+      });
+  }, [api]);
+
+  useEffect(() => {
     if (!user) return;
     const refresh = () => {
       api<NotificationItem[]>("/notifications")
@@ -173,6 +198,16 @@ export default function Home() {
     setUser(null);
   }
 
+  async function resendVerification() {
+    setError("");
+    try {
+      await api("/auth/resend-verification", { method: "POST" });
+      setNotice("Uus kinnituskiri saadeti sinu e-postile.");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Kinnituskirja saatmine ebaõnnestus");
+    }
+  }
+
   async function installApp() {
     if (!installPrompt) {
       setNotice("Ava brauseri menüü ja vali „Installi rakendus” või „Lisa avakuvale”.");
@@ -187,15 +222,23 @@ export default function Home() {
 
   if (!token || !user) {
     return (
-      <AuthScreen
-        apiBase={apiBase}
-        setApiBase={(value) => {
-          setApiBase(value.replace(/\/$/, ""));
-          localStorage.setItem("pourlog-api", value.replace(/\/$/, ""));
-        }}
-        api={api}
-        onAuthenticated={saveSession}
-      />
+      <>
+        {(notice || error) && (
+          <div className={`toast ${error ? "error" : ""}`}>
+            <span>{error || notice}</span>
+            <button onClick={() => { setNotice(""); setError(""); }}>×</button>
+          </div>
+        )}
+        <AuthScreen
+          apiBase={apiBase}
+          setApiBase={(value) => {
+            setApiBase(value.replace(/\/$/, ""));
+            localStorage.setItem("pourlog-api", value.replace(/\/$/, ""));
+          }}
+          api={api}
+          onAuthenticated={saveSession}
+        />
+      </>
     );
   }
 
@@ -231,6 +274,15 @@ export default function Home() {
       )}
 
       <section className="content">
+        {!user.emailVerified && (
+          <div className="email-verification-banner">
+            <div>
+              <strong>Kinnita oma e-post</strong>
+              <span>Saatsime kinnituse aadressile {user.email}.</span>
+            </div>
+            <button onClick={resendVerification}>Saada uuesti</button>
+          </div>
+        )}
         {tab === "feed" && (
           <Feed api={api} user={user} onLog={() => setTab("log")} onError={setError} />
         )}

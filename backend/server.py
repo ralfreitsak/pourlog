@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parent
@@ -50,6 +52,9 @@ VAPID_KEY_PATH = Path(
     os.environ.get("VAPID_PRIVATE_KEY_PATH", str(DATABASE_PATH.parent / "vapid_private.pem"))
 )
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@pourlog.app")
+APP_URL = os.environ.get("APP_URL", "http://localhost:3000").rstrip("/")
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
+EMAIL_FROM = os.environ.get("EMAIL_FROM", "PourLog <onboarding@resend.dev>")
 
 DB_LOCK = threading.RLock()
 VAPID_LOCK = threading.Lock()
@@ -83,6 +88,13 @@ def init_db() -> None:
     conn = sqlite3.connect(DATABASE_PATH)
     try:
         conn.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+        user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        if "email_verified_at" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN email_verified_at TEXT")
+            conn.execute(
+                "UPDATE users SET email_verified_at=? WHERE email_verified_at IS NULL",
+                (utc_now(),),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -375,7 +387,61 @@ def public_user(row: dict[str, Any]) -> dict[str, Any]:
         "email": row.get("email"),
         "displayName": row["display_name"],
         "avatarUrl": row.get("avatar_url"),
+        "emailVerified": bool(row.get("email_verified_at")),
     }
+
+
+def issue_email_verification(conn: sqlite3.Connection, user_id: str) -> str:
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+    conn.execute(
+        "DELETE FROM email_verification_tokens WHERE user_id=? AND used_at IS NULL",
+        (user_id,),
+    )
+    conn.execute(
+        """INSERT INTO email_verification_tokens(id,user_id,token_hash,expires_at)
+           VALUES(?,?,?,?)""",
+        (new_id("evt"), user_id, token_hash, expires_at),
+    )
+    return token
+
+
+def send_verification_email(email: str, display_name: str, token: str) -> bool:
+    if not RESEND_API_KEY:
+        return False
+    verify_url = f"{APP_URL}/?verify={token}"
+    safe_name = html.escape(display_name)
+    safe_url = html.escape(verify_url, quote=True)
+    payload = json.dumps(
+        {
+            "from": EMAIL_FROM,
+            "to": [email],
+            "subject": "Kinnita oma PourLogi e-post",
+            "html": (
+                f"<h2>Tere, {safe_name}!</h2>"
+                "<p>Vajuta allolevat nuppu, et kinnitada oma PourLogi konto e-post.</p>"
+                f'<p><a href="{safe_url}" style="display:inline-block;padding:12px 18px;'
+                "background:#f1a61b;color:#171712;text-decoration:none;border-radius:10px;"
+                'font-weight:bold">Kinnita e-post</a></p>'
+                "<p>Link kehtib 24 tundi. Kui sina kontot ei loonud, võid kirja eirata.</p>"
+            ),
+        }
+    ).encode()
+    request = Request(
+        "https://api.resend.com/emails",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=10) as response:
+            return 200 <= response.status < 300
+    except Exception:
+        return False
 
 
 class PourLogHandler(BaseHTTPRequestHandler):
@@ -447,10 +513,14 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 return self.register()
             if self.command == "POST" and path == "/auth/login":
                 return self.login()
+            if self.command == "POST" and path == "/auth/verify-email":
+                return self.verify_email()
 
             user_id = self.authenticate()
             if self.command == "GET" and path == "/me":
                 return self.me(user_id)
+            if self.command == "POST" and path == "/auth/resend-verification":
+                return self.resend_verification(user_id)
             if path == "/friends" and self.command == "GET":
                 return self.get_friends(user_id)
             if path == "/friends/requests" and self.command == "POST":
@@ -550,10 +620,19 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 "INSERT INTO users(id,username,email,password_hash,display_name) VALUES(?,?,?,?,?)",
                 (user_id, username, email, hash_password(password), display_name),
             )
+            verification_token = issue_email_verification(conn, user_id)
+        email_sent = send_verification_email(email, display_name, verification_token)
         self.respond(
             {
                 "token": create_token(user_id),
-                "user": {"id": user_id, "username": username, "displayName": display_name},
+                "user": {
+                    "id": user_id,
+                    "username": username,
+                    "email": email,
+                    "displayName": display_name,
+                    "emailVerified": False,
+                },
+                "verificationEmailSent": email_sent,
             },
             201,
         )
@@ -569,13 +648,47 @@ class PourLogHandler(BaseHTTPRequestHandler):
         self.respond(
             {
                 "token": create_token(user["id"]),
-                "user": {
-                    "id": user["id"],
-                    "username": user["username"],
-                    "displayName": user["display_name"],
-                },
+                "user": public_user(user),
             }
         )
+
+    def verify_email(self) -> None:
+        token = require_text(self.json_body(), "token", minimum=20, maximum=256)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with database() as conn:
+            record = one(
+                conn,
+                "SELECT * FROM email_verification_tokens WHERE token_hash=?",
+                (token_hash,),
+            )
+            if not record or record["used_at"]:
+                raise APIError(400, "Kinnituslink ei kehti")
+            if datetime.fromisoformat(record["expires_at"]) < datetime.now(timezone.utc):
+                raise APIError(400, "Kinnituslink on aegunud")
+            verified_at = utc_now()
+            conn.execute(
+                "UPDATE users SET email_verified_at=? WHERE id=?",
+                (verified_at, record["user_id"]),
+            )
+            conn.execute(
+                "UPDATE email_verification_tokens SET used_at=? WHERE id=?",
+                (verified_at, record["id"]),
+            )
+            user = one(conn, "SELECT * FROM users WHERE id=?", (record["user_id"],))
+        self.respond({"verified": True, "user": public_user(user)})
+
+    def resend_verification(self, user_id: str) -> None:
+        with database() as conn:
+            user = one(conn, "SELECT * FROM users WHERE id=?", (user_id,))
+            if not user:
+                raise APIError(404, "User not found")
+            if user.get("email_verified_at"):
+                return self.respond({"verified": True, "emailSent": False})
+            token = issue_email_verification(conn, user_id)
+        email_sent = send_verification_email(user["email"], user["display_name"], token)
+        if not email_sent:
+            raise APIError(503, "Kinnituskirja saatmine ebaõnnestus")
+        self.respond({"verified": False, "emailSent": True})
 
     def me(self, user_id: str) -> None:
         with database() as conn:

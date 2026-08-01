@@ -402,6 +402,11 @@ textarea { resize: vertical; line-height: 1.5; }
 .toast { position: fixed; z-index: 50; top: 88px; left: 50%; transform: translateX(-50%); width: min(520px, calc(100% - 30px)); background: var(--sage); color: white; padding: 14px 16px; border-radius: 13px; display: flex; justify-content: space-between; box-shadow: 0 12px 30px rgba(0,0,0,.16); }
 .toast.error { background: var(--danger); }
 .toast button { border: 0; background: none; color: white; font-size: 20px; cursor: pointer; }
+.email-verification-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 22px; padding: 15px 17px; border: 1px solid rgba(241, 166, 27, .6); border-radius: 15px; background: rgba(241, 166, 27, .1); }
+.email-verification-banner > div { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
+.email-verification-banner strong { font-size: 13px; }
+.email-verification-banner span { color: #55554f; font-size: 11px; overflow-wrap: anywhere; }
+.email-verification-banner button { flex: 0 0 auto; border: 0; border-radius: 10px; background: var(--amber); padding: 10px 13px; font-size: 11px; font-weight: 900; cursor: pointer; }
 
 .auth-page { min-height: 100vh; display: grid; grid-template-columns: 1.1fr .9fr; }
 .auth-brand { background: var(--ink); color: var(--paper); padding: clamp(44px, 7vw, 100px); display: flex; flex-direction: column; justify-content: center; position: relative; overflow: hidden; }
@@ -458,4 +463,6 @@ textarea { resize: vertical; line-height: 1.5; }
   .profile-head h2 { font-size: 32px; }
   .push-card { align-items: stretch; flex-direction: column; }
   .push-card > button { width: 100%; }
+  .email-verification-banner { align-items: stretch; flex-direction: column; }
+  .email-verification-banner button { width: 100%; }
 }
