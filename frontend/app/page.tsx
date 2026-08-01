@@ -59,7 +59,7 @@ type Incoming = {
   display_name: string;
 };
 
-const DEFAULT_API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:4000";
+const DEFAULT_API = "/api";
 const CATEGORY_LABELS: Record<string, string> = {
   BEER: "Õlu",
   WINE: "Vein",
