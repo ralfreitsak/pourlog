@@ -458,53 +458,64 @@ function LogDrink({
   onSuccess: (message: string) => void;
   onError: (message: string) => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<Drink[]>([]);
-  const [selected, setSelected] = useState<Drink | null>(null);
+  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [drinkName, setDrinkName] = useState("");
   const [category, setCategory] = useState("BEER");
   const [rating, setRating] = useState(4);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
 
-  async function search(value: string) {
-    setQuery(value);
-    setSelected(null);
-    if (value.trim().length < 2) return setResults([]);
+  async function preparePhoto(file: File) {
+    setPhotoBusy(true);
     try {
-      setResults(await api<Drink[]>(`/drinks/search?q=${encodeURIComponent(value)}`));
+      const objectUrl = URL.createObjectURL(file);
+      const image = new Image();
+      image.src = objectUrl;
+      await new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve();
+        image.onerror = () => reject(new Error("Pilti ei saanud avada"));
+      });
+      const maxEdge = 1280;
+      const scale = Math.min(1, maxEdge / Math.max(image.width, image.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(image.width * scale);
+      canvas.height = Math.round(image.height * scale);
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Pilti ei saanud töödelda");
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      setPhotoUrl(canvas.toDataURL("image/jpeg", 0.78));
+      URL.revokeObjectURL(objectUrl);
     } catch (caught) {
-      onError(caught instanceof Error ? caught.message : "Otsing ebaõnnestus");
+      onError(caught instanceof Error ? caught.message : "Pildi lisamine ebaõnnestus");
+    } finally {
+      setPhotoBusy(false);
     }
   }
 
-  async function createDrink() {
-    const created = await api<{ id: string }>("/drinks", {
-      method: "POST",
-      body: JSON.stringify({ name: query.trim(), category }),
-    });
-    setSelected({
-      id: created.id,
-      name: query.trim(),
-      category,
-      avgRating: 0,
-      ratingsCount: 0,
-    });
-    setResults([]);
+  function handlePhoto(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (file) preparePhoto(file);
   }
 
   async function submit() {
-    if (!selected) return;
+    if (!photoUrl || !drinkName.trim()) return;
     setBusy(true);
     try {
+      const created = await api<{ id: string }>("/drinks", {
+        method: "POST",
+        body: JSON.stringify({ name: drinkName.trim(), category }),
+      });
       await api("/checkins", {
         method: "POST",
         body: JSON.stringify({
-          drinkId: selected.id,
+          drinkId: created.id,
+          photoUrl,
           rating,
           note: note.trim() || undefined,
         }),
       });
-      onSuccess(`${selected.name} on logitud. Mõnus!`);
+      onSuccess(`${drinkName.trim()} on logitud. Mõnus!`);
     } catch (caught) {
       onError(caught instanceof Error ? caught.message : "Logimine ebaõnnestus");
     } finally {
@@ -515,92 +526,66 @@ function LogDrink({
   return (
     <div className="narrow-page">
       <p className="eyebrow">UUS SISSEKANNE</p>
-      <h2>Logi üks hea pour.</h2>
-      <p className="page-lead">Otsi joogikataloogist või lisa midagi täiesti uut.</p>
+      <h2>Pildista. Hinda. Mäleta.</h2>
+      <div className="log-steps" aria-label="Joogi lisamise sammud">
+        <span className="active">1 · Foto</span>
+        <span className={photoUrl ? "active" : ""}>2 · Jook</span>
+        <span className={photoUrl && drinkName.trim() ? "active" : ""}>3 · Hinnang</span>
+      </div>
 
-      {!selected ? (
-        <div className="search-block">
-          <label>
-            Joogi nimi
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => search(e.target.value)}
-              placeholder="Näiteks Test Lager"
-            />
+      {!photoUrl ? (
+        <div className="camera-first">
+          <div className="camera-frame" aria-hidden="true">
+            <div className="camera-lens" />
+            <span>PL</span>
+          </div>
+          <h3>Alusta joogist pildiga.</h3>
+          <p>Telefonis avaneb tagakaamera. Tee pilt nii, et pudel, purk või klaas jääb hästi näha.</p>
+          <label className="camera-button">
+            {photoBusy ? "Töötlen pilti…" : "Ava kaamera"}
+            <input type="file" accept="image/*" capture="environment" onChange={handlePhoto} disabled={photoBusy} />
           </label>
-          {!!results.length && (
-            <div className="result-menu">
-              {results.map((drink) => (
-                <button key={drink.id} onClick={() => setSelected(drink)}>
-                  <span>
-                    <strong>{drink.name}</strong>
-                    <small>{drink.brand || CATEGORY_LABELS[drink.category]}</small>
-                  </span>
-                  {drink.avgRating > 0 && <Stars value={drink.avgRating} compact />}
-                </button>
-              ))}
-            </div>
-          )}
-          {query.trim().length >= 2 && (
-            <div className="create-new">
-              <span>Ei leidnud õiget?</span>
+          <small>Arvutis saad kaamerapildi asemel valida pildifaili.</small>
+        </div>
+      ) : (
+        <>
+          <div className="photo-review">
+            <img src={photoUrl} alt="Lisatava joogi foto" />
+            <label className="retake-button">
+              Tee uus pilt
+              <input type="file" accept="image/*" capture="environment" onChange={handlePhoto} />
+            </label>
+          </div>
+          <div className="drink-details-panel">
+            <label>
+              Joogi nimi
+              <input autoFocus value={drinkName} onChange={(e) => setDrinkName(e.target.value)} placeholder="Näiteks Test Lager" />
+            </label>
+            <div>
+              <p className="field-caption">Kategooria</p>
               <div className="category-picker">
                 {Object.entries(CATEGORY_LABELS).map(([key, label]) => (
-                  <button
-                    key={key}
-                    className={category === key ? "active" : ""}
-                    onClick={() => setCategory(key)}
-                  >
+                  <button type="button" key={key} className={category === key ? "active" : ""} onClick={() => setCategory(key)}>
                     {label}
                   </button>
                 ))}
               </div>
-              <button className="outline-button" onClick={createDrink}>
-                Lisa “{query.trim()}” kataloogi
-              </button>
             </div>
-          )}
-        </div>
-      ) : (
-        <div className="selected-drink">
-          <div>
-            <span>{CATEGORY_LABELS[selected.category]}</span>
-            <h3>{selected.name}</h3>
-            <p>{selected.brand || "Sinu uus avastus"}</p>
           </div>
-          <button onClick={() => setSelected(null)}>Muuda</button>
-        </div>
-      )}
-
-      {selected && (
-        <div className="rating-panel">
-          <div className="rating-number">{rating.toFixed(1)}</div>
-          <p>Kui hea see oli?</p>
-          <input
-            className="rating-range"
-            type="range"
-            min="1"
-            max="5"
-            step="0.5"
-            value={rating}
-            onChange={(e) => setRating(Number(e.target.value))}
-          />
-          <div className="range-labels"><span>Ei kordaks</span><span>Uus lemmik</span></div>
-          <label>
-            Maitsemärge <small>(vabatahtlik)</small>
-            <textarea
-              rows={4}
-              maxLength={500}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="Mis jäi meelde?"
-            />
-          </label>
-          <button className="primary-button" disabled={busy} onClick={submit}>
-            {busy ? "Salvestan…" : "Salvesta pour"}
-          </button>
-        </div>
+          <div className="rating-panel">
+            <div className="rating-number">{rating.toFixed(1)}</div>
+            <p>Kui hea see oli?</p>
+            <input className="rating-range" type="range" min="1" max="5" step="0.5" value={rating} onChange={(e) => setRating(Number(e.target.value))} />
+            <div className="range-labels"><span>Ei kordaks</span><span>Uus lemmik</span></div>
+            <label>
+              Maitsemärge <small>(vabatahtlik)</small>
+              <textarea rows={4} maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Mis jäi meelde?" />
+            </label>
+            <button className="primary-button" disabled={busy || !drinkName.trim()} onClick={submit}>
+              {busy ? "Salvestan…" : "Salvesta pour"}
+            </button>
+          </div>
+        </>
       )}
     </div>
   );
