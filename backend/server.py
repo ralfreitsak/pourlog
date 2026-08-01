@@ -46,8 +46,13 @@ if not DATABASE_PATH.is_absolute():
     DATABASE_PATH = ROOT / DATABASE_PATH
 JWT_SECRET = os.environ.get("JWT_SECRET", "development-secret-change-me")
 PORT = int(os.environ.get("PORT", "4000"))
+VAPID_KEY_PATH = Path(
+    os.environ.get("VAPID_PRIVATE_KEY_PATH", str(DATABASE_PATH.parent / "vapid_private.pem"))
+)
+VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@pourlog.app")
 
 DB_LOCK = threading.RLock()
+VAPID_LOCK = threading.Lock()
 DRINK_CATEGORIES = {"BEER", "WINE", "SPIRIT", "COCKTAIL", "OTHER"}
 BUSINESS_CATEGORIES = {"BAR", "RESTAURANT", "LIQUOR_STORE", "BREWERY", "WINERY", "OTHER"}
 VISIBILITIES = {"FRIENDS", "PRIVATE", "PUBLIC"}
@@ -209,6 +214,115 @@ def recompute_drink(conn: sqlite3.Connection, drink_id: str) -> None:
     )
 
 
+def vapid_public_key() -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    with VAPID_LOCK:
+        VAPID_KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if VAPID_KEY_PATH.exists():
+            private_key = serialization.load_pem_private_key(
+                VAPID_KEY_PATH.read_bytes(), password=None
+            )
+        else:
+            private_key = ec.generate_private_key(ec.SECP256R1())
+            VAPID_KEY_PATH.write_bytes(
+                private_key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.TraditionalOpenSSL,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+            )
+            try:
+                VAPID_KEY_PATH.chmod(0o600)
+            except OSError:
+                pass
+        raw_public_key = private_key.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+    return b64url(raw_public_key)
+
+
+def push_message(row: dict[str, Any]) -> str:
+    actor = row["actorDisplayName"]
+    if row["type"] == "REACTION":
+        return f"{actor} pani sinu {row.get('drinkName') or 'joogi'} postitusele südame."
+    if row["type"] == "COMMENT":
+        return f"{actor} vastas sinu {row.get('drinkName') or 'joogi'} postitusele."
+    if row["type"] == "FRIEND_REQUEST":
+        return f"{actor} saatis sulle sõbrakutse."
+    return f"{actor} võttis sinu sõbrakutse vastu."
+
+
+def deliver_push(notification_id: str) -> None:
+    try:
+        from pywebpush import WebPushException, webpush
+
+        with database() as conn:
+            notification = one(
+                conn,
+                """SELECT n.type,n.user_id userId,u.display_name actorDisplayName,
+                          d.name drinkName
+                   FROM notifications n
+                   JOIN users u ON u.id=n.actor_id
+                   LEFT JOIN check_ins c ON c.id=n.check_in_id
+                   LEFT JOIN drinks d ON d.id=c.drink_id
+                   WHERE n.id=?""",
+                (notification_id,),
+            )
+            if not notification:
+                return
+            subscriptions = many(
+                conn,
+                "SELECT endpoint,p256dh,auth FROM push_subscriptions WHERE user_id=?",
+                (notification["userId"],),
+            )
+        payload = json.dumps(
+            {
+                "title": "PourLog",
+                "body": push_message(notification),
+                "url": "/",
+                "tag": notification_id,
+            },
+            ensure_ascii=False,
+        )
+        expired: list[str] = []
+        for subscription in subscriptions:
+            try:
+                webpush(
+                    subscription_info={
+                        "endpoint": subscription["endpoint"],
+                        "keys": {
+                            "p256dh": subscription["p256dh"],
+                            "auth": subscription["auth"],
+                        },
+                    },
+                    data=payload,
+                    vapid_private_key=str(VAPID_KEY_PATH),
+                    vapid_claims={"sub": VAPID_SUBJECT},
+                    ttl=86400,
+                    timeout=10,
+                )
+            except WebPushException as exc:
+                if exc.response is not None and exc.response.status_code in (404, 410):
+                    expired.append(subscription["endpoint"])
+            except Exception:
+                continue
+        if expired:
+            with database() as conn:
+                conn.executemany(
+                    "DELETE FROM push_subscriptions WHERE endpoint=?",
+                    [(endpoint,) for endpoint in expired],
+                )
+    except Exception:
+        return
+
+
+def queue_push(notification_id: str) -> None:
+    threading.Thread(target=deliver_push, args=(notification_id,), daemon=True).start()
+
+
 def add_notification(
     conn: sqlite3.Connection,
     recipient_id: str,
@@ -232,12 +346,15 @@ def add_notification(
                 "UPDATE notifications SET read_at=NULL, created_at=CURRENT_TIMESTAMP WHERE id=?",
                 (existing["id"],),
             )
+            queue_push(existing["id"])
             return
+    notification_id = new_id("ntf")
     conn.execute(
         """INSERT INTO notifications(id,user_id,actor_id,type,check_in_id,friendship_id)
            VALUES(?,?,?,?,?,?)""",
-        (new_id("ntf"), recipient_id, actor_id, kind, checkin_id, friendship_id),
+        (notification_id, recipient_id, actor_id, kind, checkin_id, friendship_id),
     )
+    queue_push(notification_id)
 
 
 def membership(conn: sqlite3.Connection, business_id: str, user_id: str) -> dict[str, Any]:
@@ -345,6 +462,12 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 return self.notifications(user_id)
             if path == "/notifications/read" and self.command == "PATCH":
                 return self.read_notifications(user_id)
+            if path == "/push/public-key" and self.command == "GET":
+                return self.respond({"publicKey": vapid_public_key()})
+            if path == "/push/subscribe" and self.command == "POST":
+                return self.subscribe_push(user_id)
+            if path == "/push/subscribe" and self.command == "DELETE":
+                return self.unsubscribe_push(user_id)
 
             match = re.fullmatch(r"/friends/requests/([^/]+)/(accept|decline)", path)
             if match and self.command == "POST":
@@ -550,6 +673,36 @@ class PourLogHandler(BaseHTTPRequestHandler):
             conn.execute(
                 "UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL",
                 (utc_now(), user_id),
+            )
+        self.respond(status=204)
+
+    def subscribe_push(self, user_id: str) -> None:
+        body = self.json_body()
+        endpoint = require_text(body, "endpoint", maximum=4096)
+        keys = body.get("keys")
+        if not isinstance(keys, dict):
+            raise APIError(400, "Push subscription keys required")
+        p256dh = require_text(keys, "p256dh", maximum=512)
+        auth = require_text(keys, "auth", maximum=512)
+        if not endpoint.startswith("https://"):
+            raise APIError(400, "Invalid push endpoint")
+        with database() as conn:
+            conn.execute(
+                """INSERT INTO push_subscriptions(id,user_id,endpoint,p256dh,auth)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(endpoint) DO UPDATE SET
+                     user_id=excluded.user_id,p256dh=excluded.p256dh,auth=excluded.auth,
+                     updated_at=CURRENT_TIMESTAMP""",
+                (new_id("psh"), user_id, endpoint, p256dh, auth),
+            )
+        self.respond({"subscribed": True}, 201)
+
+    def unsubscribe_push(self, user_id: str) -> None:
+        endpoint = require_text(self.json_body(), "endpoint", maximum=4096)
+        with database() as conn:
+            conn.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint=? AND user_id=?",
+                (endpoint, user_id),
             )
         self.respond(status=204)
 

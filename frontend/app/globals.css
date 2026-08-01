@@ -231,6 +231,13 @@ h3 { letter-spacing: -0.4px; }
 
 .notifications-page { width: min(760px, 100%); margin: 0 auto; }
 .page-heading { margin-bottom: 24px; }
+.push-card { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 18px; padding: 17px 18px; border: 1px solid rgba(241, 166, 27, .55); border-radius: 17px; background: rgba(241, 166, 27, .09); }
+.push-card > div { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+.push-card strong { font-size: 14px; }
+.push-card p { color: #55554f; font-size: 12px; line-height: 1.45; }
+.push-card small { color: var(--amber-dark); font-size: 11px; line-height: 1.4; }
+.push-card > button { flex: 0 0 auto; border: 0; border-radius: 12px; background: var(--amber); padding: 11px 14px; color: var(--ink); font-size: 11px; font-weight: 900; cursor: pointer; }
+.push-card > button:disabled { cursor: default; opacity: .5; }
 .notification-list { display: grid; gap: 10px; }
 .notification-card { width: 100%; display: grid; grid-template-columns: auto 1fr auto; gap: 13px; align-items: center; padding: 16px; border: 1px solid var(--line); border-radius: 17px; background: rgba(255, 253, 248, .75); color: var(--ink); font: inherit; text-align: left; cursor: default; }
 .notification-card.unread { border-color: rgba(241, 166, 27, .65); background: rgba(241, 166, 27, .09); }
@@ -449,4 +456,6 @@ textarea { resize: vertical; line-height: 1.5; }
   .profile-head { align-items: flex-start; }
   .profile-avatar { width: 70px; height: 70px; font-size: 30px; }
   .profile-head h2 { font-size: 32px; }
+  .push-card { align-items: stretch; flex-direction: column; }
+  .push-card > button { width: 100%; }
 }

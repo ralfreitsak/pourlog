@@ -87,6 +87,15 @@ function timeAgo(value: string) {
   return `${Math.floor(seconds / 86400)} p tagasi`;
 }
 
+function urlBase64ToArrayBuffer(value: string): ArrayBuffer {
+  const padding = "=".repeat((4 - (value.length % 4)) % 4);
+  const raw = atob((value + padding).replace(/-/g, "+").replace(/_/g, "/"));
+  const buffer = new ArrayBuffer(raw.length);
+  const bytes = new Uint8Array(buffer);
+  for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index);
+  return buffer;
+}
+
 export default function Home() {
   const [apiBase, setApiBase] = useState(DEFAULT_API);
   const [token, setToken] = useState("");
@@ -288,6 +297,9 @@ function Notifications({
   onOpenFriends: () => void;
 }) {
   const [items, setItems] = useState<NotificationItem[] | null>(null);
+  const [pushStatus, setPushStatus] = useState<"checking" | "ready" | "enabled" | "denied" | "unsupported">("checking");
+  const [pushMessage, setPushMessage] = useState("");
+  const [pushBusy, setPushBusy] = useState(false);
 
   useEffect(() => {
     api<NotificationItem[]>("/notifications")
@@ -301,6 +313,76 @@ function Notifications({
       })
       .catch(() => setItems([]));
   }, [api, onRead]);
+
+  useEffect(() => {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+      setPushStatus("unsupported");
+      return;
+    }
+    navigator.serviceWorker.ready
+      .then((registration) => registration.pushManager.getSubscription())
+      .then((subscription) => {
+        if (subscription) setPushStatus("enabled");
+        else setPushStatus(Notification.permission === "denied" ? "denied" : "ready");
+      })
+      .catch(() => setPushStatus("unsupported"));
+  }, []);
+
+  async function enablePush() {
+    setPushBusy(true);
+    setPushMessage("");
+    try {
+      const standalone = window.matchMedia("(display-mode: standalone)").matches
+        || (navigator as Navigator & { standalone?: boolean }).standalone === true;
+      if (!standalone && /iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+        throw new Error("Ava PourLog avakuvale lisatud äpist ja proovi uuesti.");
+      }
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted") {
+        setPushStatus("denied");
+        throw new Error("Teavituste luba jäi andmata. Seda saad muuta iPhone'i seadetes.");
+      }
+      const { publicKey } = await api<{ publicKey: string }>("/push/public-key");
+      const registration = await navigator.serviceWorker.ready;
+      const existing = await registration.pushManager.getSubscription();
+      const subscription = existing || await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToArrayBuffer(publicKey),
+      });
+      await api("/push/subscribe", {
+        method: "POST",
+        body: JSON.stringify(subscription.toJSON()),
+      });
+      setPushStatus("enabled");
+      setPushMessage("Telefoni teavitused on lubatud.");
+    } catch (caught) {
+      setPushMessage(caught instanceof Error ? caught.message : "Teavituste lubamine ebaõnnestus.");
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function disablePush() {
+    setPushBusy(true);
+    setPushMessage("");
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.getSubscription();
+      if (subscription) {
+        await api("/push/subscribe", {
+          method: "DELETE",
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        });
+        await subscription.unsubscribe();
+      }
+      setPushStatus("ready");
+      setPushMessage("Telefoni teavitused on välja lülitatud.");
+    } catch (caught) {
+      setPushMessage(caught instanceof Error ? caught.message : "Teavituste muutmine ebaõnnestus.");
+    } finally {
+      setPushBusy(false);
+    }
+  }
 
   function message(item: NotificationItem) {
     if (item.type === "REACTION") {
@@ -319,6 +401,33 @@ function Notifications({
         <p className="eyebrow">SINU UUDISED</p>
         <h2>Teavitused</h2>
       </div>
+      <section className="push-card">
+        <div>
+          <strong>Telefoni teavitused</strong>
+          <p>
+            {pushStatus === "enabled"
+              ? "Südamed, kommentaarid ja sõbrakutsed võivad ilmuda sinu lukustuskuvale."
+              : "Luba märguanded, et sa ei peaks uudiste nägemiseks äppi avama."}
+          </p>
+          {pushMessage && <small>{pushMessage}</small>}
+          {pushStatus === "denied" && !pushMessage && (
+            <small>Luba PourLogi teavitused iPhone'i Settings → Notifications alt.</small>
+          )}
+          {pushStatus === "unsupported" && (
+            <small>iPhone'is lisa PourLog esmalt avakuvale ja ava äpp sealt.</small>
+          )}
+        </div>
+        {pushStatus === "enabled" ? (
+          <button disabled={pushBusy} onClick={disablePush}>Lülita välja</button>
+        ) : (
+          <button
+            disabled={pushBusy || pushStatus === "checking" || pushStatus === "denied" || pushStatus === "unsupported"}
+            onClick={enablePush}
+          >
+            {pushBusy ? "Luban…" : "Luba teavitused"}
+          </button>
+        )}
+      </section>
       {items === null && <div className="empty-card">Laen teavitusi…</div>}
       {items?.length === 0 && (
         <div className="empty-card hero-empty">
