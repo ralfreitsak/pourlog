@@ -35,6 +35,7 @@ type FeedItem = {
   createdAt: string;
   reactionCount: number;
   commentCount: number;
+  likedByMe: boolean | number;
 };
 
 type Reaction = { emoji: string; displayName: string };
@@ -605,7 +606,6 @@ function Feed({
   const [openComments, setOpenComments] = useState<string | null>(null);
   const [comments, setComments] = useState<Record<string, Comment[]>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
-  const [liked, setLiked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<string | null>(null);
 
   const load = useCallback(() => {
@@ -621,20 +621,22 @@ function Feed({
   useEffect(load, [load]);
 
   async function like(checkinId: string) {
+    const isLiked = Boolean(items?.find((item) => item.id === checkinId)?.likedByMe);
     setBusy(`like-${checkinId}`);
     onError("");
     try {
       await api(`/checkins/${checkinId}/reactions`, {
-        method: "POST",
-        body: JSON.stringify({ emoji: "❤️" }),
+        method: isLiked ? "DELETE" : "POST",
+        ...(isLiked ? {} : { body: JSON.stringify({ emoji: "❤️" }) }),
       });
       const reactions = await api<Reaction[]>(`/checkins/${checkinId}/reactions`);
       setItems((current) =>
         current?.map((item) =>
-          item.id === checkinId ? { ...item, reactionCount: reactions.length } : item,
+          item.id === checkinId
+            ? { ...item, reactionCount: reactions.length, likedByMe: !isLiked }
+            : item,
         ) || current,
       );
-      setLiked((current) => new Set(current).add(checkinId));
     } catch (caught) {
       onError(caught instanceof Error ? caught.message : "Reaktsiooni lisamine ebaõnnestus");
     } finally {
@@ -723,12 +725,14 @@ function Feed({
                 {item.note && <p>“{item.note}”</p>}
                 <div className="social-row">
                   <button
-                    className={liked.has(item.id) ? "liked" : ""}
+                    className={item.likedByMe ? "liked" : ""}
                     disabled={busy === `like-${item.id}`}
                     onClick={() => like(item.id)}
-                    aria-label={`Pane ${item.displayName} postitusele süda`}
+                    aria-label={item.likedByMe
+                      ? `Eemalda ${item.displayName} postituselt süda`
+                      : `Pane ${item.displayName} postitusele süda`}
                   >
-                    {liked.has(item.id) ? "♥" : "♡"} {item.reactionCount || ""}
+                    {item.likedByMe ? "♥" : "♡"} {item.reactionCount || ""}
                   </button>
                   <button
                     className={openComments === item.id ? "active" : ""}

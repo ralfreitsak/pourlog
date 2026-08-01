@@ -970,6 +970,11 @@ class PourLogHandler(BaseHTTPRequestHandler):
                         "DELETE FROM reactions WHERE check_in_id=? AND user_id=?",
                         (checkin_id, user_id),
                     )
+                    conn.execute(
+                        """DELETE FROM notifications
+                           WHERE type='REACTION' AND check_in_id=? AND actor_id=?""",
+                        (checkin_id, user_id),
+                    )
                     return self.respond(status=204)
                 if self.command == "POST":
                     emoji = require_text(self.json_body(), "emoji", maximum=8)
@@ -1107,13 +1112,15 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 f"""SELECT c.id,c.rating,c.note,c.photo_url photoUrl,c.status,c.created_at createdAt,
                            u.display_name displayName,u.username,d.id drinkId,d.name drinkName,d.category,
                            (SELECT COUNT(*) FROM reactions WHERE check_in_id=c.id) reactionCount,
-                           (SELECT COUNT(*) FROM comments WHERE check_in_id=c.id) commentCount
+                           (SELECT COUNT(*) FROM comments WHERE check_in_id=c.id) commentCount,
+                           EXISTS(SELECT 1 FROM reactions mine
+                                  WHERE mine.check_in_id=c.id AND mine.user_id=?) likedByMe
                     FROM check_ins c JOIN users u ON u.id=c.user_id
                     JOIN drinks d ON d.id=c.drink_id
                     WHERE c.user_id IN ({placeholders(circle)})
                       AND c.visibility!='PRIVATE' AND c.status='RATED'
                     ORDER BY c.created_at DESC LIMIT ?""",
-                tuple(circle + [limit]),
+                tuple([user_id] + circle + [limit]),
             )
         self.respond(rows)
 
