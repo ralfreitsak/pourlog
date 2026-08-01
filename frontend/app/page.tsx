@@ -194,6 +194,27 @@ export default function Home() {
     setUser(null);
   }
 
+  async function deleteAccount() {
+    const confirmation = window.prompt(
+      "See kustutab jäädavalt sinu konto, postitused, kommentaarid ja sõprussuhted. Kinnituseks kirjuta KUSTUTA",
+    );
+    if (confirmation === null) return;
+    if (confirmation !== "KUSTUTA") {
+      setError("Kontot ei kustutatud. Kinnituseks tuleb kirjutada KUSTUTA.");
+      return;
+    }
+    try {
+      await api("/me", {
+        method: "DELETE",
+        body: JSON.stringify({ confirmation }),
+      });
+      setUser(null);
+      setNotice("Sinu konto ja andmed on kustutatud.");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Konto kustutamine ebaõnnestus");
+    }
+  }
+
   async function resendVerification() {
     setError("");
     try {
@@ -301,6 +322,7 @@ export default function Home() {
             user={user}
             onInstall={installApp}
             onLogout={logout}
+            onDeleteAccount={deleteAccount}
           />
         )}
       </section>
@@ -499,7 +521,8 @@ function AuthScreen({
   api: <T,>(path: string, options?: RequestInit) => Promise<T>;
   onAuthenticated: (user: User) => void;
 }) {
-  const [mode, setMode] = useState<"login" | "register">("login");
+  const [mode, setMode] = useState<"login" | "register" | "forgot" | "reset">("login");
+  const [resetToken, setResetToken] = useState("");
   const [form, setForm] = useState({
     username: "",
     email: "",
@@ -507,13 +530,45 @@ function AuthScreen({
     displayName: "",
   });
   const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("reset");
+    if (token) {
+      setResetToken(token);
+      setMode("reset");
+    }
+  }, []);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     setError("");
+    setMessage("");
     try {
+      if (mode === "forgot") {
+        const result = await api<{ message: string }>("/auth/forgot-password", {
+          method: "POST",
+          body: JSON.stringify({ email: form.email }),
+        });
+        setMessage(result.message);
+        return;
+      }
+      if (mode === "reset") {
+        await api("/auth/reset-password", {
+          method: "POST",
+          body: JSON.stringify({ token: resetToken, password: form.password }),
+        });
+        const params = new URLSearchParams(window.location.search);
+        params.delete("reset");
+        window.history.replaceState({}, "", `${window.location.pathname}${params.size ? `?${params}` : ""}`);
+        setForm({ ...form, password: "" });
+        setMode("login");
+        setMessage("Parool on muudetud. Nüüd saad sisse logida.");
+        return;
+      }
       const result = await api<{ token: string; user: User }>(`/auth/${mode}`, {
         method: "POST",
         body: JSON.stringify(
@@ -547,14 +602,21 @@ function AuthScreen({
 
       <section className="auth-panel">
         <div className="auth-logo">Pour<span>Log</span></div>
-        <div className="segmented">
-          <button className={mode === "login" ? "active" : ""} onClick={() => setMode("login")}>
-            Logi sisse
-          </button>
-          <button className={mode === "register" ? "active" : ""} onClick={() => setMode("register")}>
-            Loo konto
-          </button>
-        </div>
+        {(mode === "login" || mode === "register") ? (
+          <div className="segmented">
+            <button className={mode === "login" ? "active" : ""} onClick={() => setMode("login")}>
+              Logi sisse
+            </button>
+            <button className={mode === "register" ? "active" : ""} onClick={() => setMode("register")}>
+              Loo konto
+            </button>
+          </div>
+        ) : (
+          <div className="auth-flow-title">
+            <button type="button" onClick={() => setMode("login")}>← Tagasi</button>
+            <h2>{mode === "forgot" ? "Taasta parool" : "Määra uus parool"}</h2>
+          </div>
+        )}
         <form onSubmit={submit}>
           {mode === "register" && (
             <>
@@ -579,31 +641,34 @@ function AuthScreen({
               </label>
             </>
           )}
-          <label>
-            Kasutajanimi
-            <input
-              required
-              minLength={mode === "register" ? 3 : 1}
-              value={form.username}
-              onChange={(e) => setForm({ ...form, username: e.target.value })}
-              placeholder="kasutajanimi"
-            />
-          </label>
-          <label>
-            Parool
-            <input
-              required
-              minLength={mode === "register" ? 8 : 1}
-              type="password"
-              value={form.password}
-              onChange={(e) => setForm({ ...form, password: e.target.value })}
-              placeholder="vähemalt 8 märki"
-            />
-          </label>
+          {mode === "forgot" && (
+            <label>
+              Konto e-post
+              <input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="sina@email.ee" />
+            </label>
+          )}
+          {(mode === "login" || mode === "register") && (
+            <label>
+              Kasutajanimi
+              <input required minLength={mode === "register" ? 3 : 1} value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} placeholder="kasutajanimi" />
+            </label>
+          )}
+          {mode !== "forgot" && (
+            <label>
+              Parool
+              <input required minLength={mode === "reset" || mode === "register" ? 10 : 1} type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder={mode === "reset" || mode === "register" ? "vähemalt 10 märki" : "parool"} />
+            </label>
+          )}
           {error && <p className="form-error">{error}</p>}
+          {message && <p className="form-success">{message}</p>}
           <button className="primary-button" disabled={busy}>
-            {busy ? "Ühendan…" : mode === "login" ? "Sisene PourLogi" : "Alusta logimist"}
+            {busy ? "Oota…" : mode === "login" ? "Sisene PourLogi" : mode === "register" ? "Alusta logimist" : mode === "forgot" ? "Saada taastamislink" : "Muuda parool"}
           </button>
+          {mode === "login" && (
+            <button className="text-button" type="button" onClick={() => { setMode("forgot"); setError(""); setMessage(""); }}>
+              Unustasid parooli?
+            </button>
+          )}
         </form>
       </section>
     </main>
@@ -1098,10 +1163,12 @@ function Profile({
   user,
   onInstall,
   onLogout,
+  onDeleteAccount,
 }: {
   user: User;
   onInstall: () => void;
-  onLogout: () => void;
+  onLogout: () => void | Promise<void>;
+  onDeleteAccount: () => void | Promise<void>;
 }) {
   return (
     <div className="narrow-page">
@@ -1113,6 +1180,7 @@ function Profile({
         <h3>Rakendus</h3>
         <button className="settings-row" onClick={onInstall}><span>Paigalda PourLog äpina</span><strong>→</strong></button>
         <button className="settings-row danger" onClick={onLogout}><span>Logi välja</span><strong>→</strong></button>
+        <button className="settings-row danger" onClick={onDeleteAccount}><span>Kustuta konto ja andmed</span><strong>×</strong></button>
       </div>
     </div>
   );

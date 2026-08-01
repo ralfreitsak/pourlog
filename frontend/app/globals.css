@@ -426,6 +426,11 @@ textarea { resize: vertical; line-height: 1.5; }
 .segmented button.active { background: var(--white); box-shadow: 0 4px 12px rgba(0,0,0,.06); }
 .auth-panel form { display: grid; gap: 15px; }
 .form-error { background: rgba(165,66,50,.08); color: var(--danger); border-radius: 10px; padding: 11px; font-size: 12px; margin: 0; }
+.form-success { background: rgba(56,104,81,.1); color: var(--sage); border-radius: 10px; padding: 11px; font-size: 12px; margin: 0; }
+.text-button { border: 0; background: none; color: var(--muted); text-decoration: underline; padding: 3px; font-size: 12px; cursor: pointer; }
+.auth-flow-title { margin-bottom: 24px; }
+.auth-flow-title button { border: 0; background: none; color: var(--muted); padding: 0; cursor: pointer; }
+.auth-flow-title h2 { margin-top: 12px; font-size: 32px; }
 .settings-link { border: 0; background: none; color: var(--muted); text-decoration: underline; padding: 16px 0 0; font-size: 11px; cursor: pointer; }
 .api-setting { margin-top: 15px; }
 .api-setting small { color: var(--muted); }

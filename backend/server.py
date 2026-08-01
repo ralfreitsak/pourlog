@@ -57,6 +57,8 @@ APP_URL = os.environ.get("APP_URL", "http://localhost:3000").rstrip("/")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "PourLog <onboarding@resend.dev>")
 SESSION_COOKIE_NAME = "pourlog_session"
+BACKUP_DIR = Path(os.environ.get("BACKUP_DIR", str(DATABASE_PATH.parent / "backups")))
+BACKUP_RETENTION = max(1, int(os.environ.get("BACKUP_RETENTION", "7")))
 APP_ORIGIN_PARTS = urlparse(APP_URL)
 APP_ORIGIN = f"{APP_ORIGIN_PARTS.scheme}://{APP_ORIGIN_PARTS.netloc}"
 ALLOWED_ORIGINS = {
@@ -67,8 +69,6 @@ ALLOWED_ORIGINS = {
 
 DB_LOCK = threading.RLock()
 VAPID_LOCK = threading.Lock()
-RATE_LIMIT_LOCK = threading.Lock()
-RATE_LIMITS: dict[str, list[float]] = {}
 DRINK_CATEGORIES = {"BEER", "WINE", "SPIRIT", "COCKTAIL", "OTHER"}
 BUSINESS_CATEGORIES = {"BAR", "RESTAURANT", "LIQUOR_STORE", "BREWERY", "WINERY", "OTHER"}
 VISIBILITIES = {"FRIENDS", "PRIVATE", "PUBLIC"}
@@ -95,26 +95,35 @@ def check_rate_limit(
 ) -> None:
     now = time.time()
     cutoff = now - window_seconds
-    with RATE_LIMIT_LOCK:
-        attempts = [timestamp for timestamp in RATE_LIMITS.get(key, []) if timestamp > cutoff]
+    with database() as conn:
+        conn.execute(
+            "DELETE FROM rate_limit_attempts WHERE key=? AND attempted_at<=?",
+            (key, cutoff),
+        )
+        attempts = many(
+            conn,
+            "SELECT attempted_at FROM rate_limit_attempts WHERE key=? ORDER BY attempted_at",
+            (key,),
+        )
         if len(attempts) >= limit:
-            retry_after = max(1, int(attempts[0] + window_seconds - now) + 1)
+            retry_after = max(
+                1, int(attempts[0]["attempted_at"] + window_seconds - now) + 1
+            )
             raise APIError(429, "Too many attempts. Please try again later.", retryAfter=retry_after)
         if record:
-            attempts.append(now)
-        RATE_LIMITS[key] = attempts
-
-        # Keep the in-memory limiter bounded during long-running deployments.
-        if len(RATE_LIMITS) > 10_000:
-            stale_before = now - 86_400
-            for stored_key in list(RATE_LIMITS):
-                if not RATE_LIMITS[stored_key] or RATE_LIMITS[stored_key][-1] < stale_before:
-                    del RATE_LIMITS[stored_key]
+            conn.execute(
+                "INSERT INTO rate_limit_attempts(key,attempted_at) VALUES(?,?)",
+                (key, now),
+            )
+        if secrets.randbelow(100) == 0:
+            conn.execute(
+                "DELETE FROM rate_limit_attempts WHERE attempted_at<?", (now - 86_400,)
+            )
 
 
 def clear_rate_limit(key: str) -> None:
-    with RATE_LIMIT_LOCK:
-        RATE_LIMITS.pop(key, None)
+    with database() as conn:
+        conn.execute("DELETE FROM rate_limit_attempts WHERE key=?", (key,))
 
 
 def dict_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -155,6 +164,33 @@ def database():
             raise
         finally:
             conn.close()
+
+
+def create_backup() -> Path:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup_path = BACKUP_DIR / f"pourlog-{stamp}.sqlite3"
+    with DB_LOCK:
+        source = sqlite3.connect(DATABASE_PATH)
+        destination = sqlite3.connect(backup_path)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+    backups = sorted(BACKUP_DIR.glob("pourlog-*.sqlite3"), reverse=True)
+    for old_backup in backups[BACKUP_RETENTION:]:
+        old_backup.unlink(missing_ok=True)
+    return backup_path
+
+
+def backup_worker() -> None:
+    while True:
+        time.sleep(86_400)
+        try:
+            create_backup()
+        except Exception as exc:
+            print(f"Backup failed: {exc}", file=sys.stderr)
 
 
 def one(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> dict[str, Any] | None:
@@ -254,6 +290,39 @@ def session_cookie(token: str = "", *, clear: bool = False) -> str:
     else:
         parts.append("Max-Age=2592000")
     return "; ".join(parts)
+
+
+def issue_session(conn: sqlite3.Connection, user_id: str) -> str:
+    token = secrets.token_urlsafe(48)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    expires_at = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    conn.execute("DELETE FROM sessions WHERE expires_at<=?", (utc_now(),))
+    conn.execute(
+        "INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES(?,?,?,?)",
+        (new_id("ses"), user_id, token_hash, expires_at),
+    )
+    return token
+
+
+def session_user(token: str) -> str:
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    with database() as conn:
+        session = one(
+            conn,
+            "SELECT user_id,expires_at FROM sessions WHERE token_hash=?",
+            (token_hash,),
+        )
+        if not session or datetime.fromisoformat(session["expires_at"]) <= datetime.now(timezone.utc):
+            if session:
+                conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+            raise APIError(401, "Invalid or expired session")
+        return session["user_id"]
+
+
+def revoke_session(token: str) -> None:
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    with database() as conn:
+        conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
 
 
 def friend_ids(conn: sqlite3.Connection, user_id: str) -> list[str]:
@@ -494,6 +563,22 @@ def issue_email_verification(conn: sqlite3.Connection, user_id: str) -> str:
     return token
 
 
+def issue_password_reset(conn: sqlite3.Connection, user_id: str) -> str:
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    conn.execute(
+        "DELETE FROM password_reset_tokens WHERE user_id=? AND used_at IS NULL",
+        (user_id,),
+    )
+    conn.execute(
+        """INSERT INTO password_reset_tokens(id,user_id,token_hash,expires_at)
+           VALUES(?,?,?,?)""",
+        (new_id("prt"), user_id, token_hash, expires_at),
+    )
+    return token
+
+
 def send_verification_email(email: str, display_name: str, token: str) -> bool:
     if not RESEND_API_KEY:
         return False
@@ -514,6 +599,44 @@ def send_verification_email(email: str, display_name: str, token: str) -> bool:
                 "<p>Link kehtib 24 tundi. Kui sina kontot ei loonud, võid kirja eirata.</p>"
             ),
         }
+    ).encode()
+    request = Request(
+        "https://api.resend.com/emails",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=10) as response:
+            return 200 <= response.status < 300
+    except Exception:
+        return False
+
+
+def send_password_reset_email(email: str, display_name: str, token: str) -> bool:
+    if not RESEND_API_KEY:
+        return False
+    reset_url = f"{APP_URL}/?reset={token}"
+    safe_name = html.escape(display_name)
+    safe_url = html.escape(reset_url, quote=True)
+    payload = json.dumps(
+        {
+            "from": EMAIL_FROM,
+            "to": [email],
+            "subject": "Taasta oma PourLogi parool",
+            "html": (
+                f"<h2>Tere, {safe_name}!</h2>"
+                "<p>Saime palve sinu PourLogi konto parooli muutmiseks.</p>"
+                f'<p><a href="{safe_url}" style="display:inline-block;padding:12px 18px;'
+                "background:#f1a61b;color:#171712;text-decoration:none;border-radius:10px;"
+                'font-weight:bold">Määra uus parool</a></p>'
+                "<p>Link kehtib ühe tunni. Kui sina seda ei palunud, võid kirja eirata.</p>"
+            ),
+        },
+        ensure_ascii=False,
     ).encode()
     request = Request(
         "https://api.resend.com/emails",
@@ -600,16 +723,25 @@ class PourLogHandler(BaseHTTPRequestHandler):
     def authenticate(self) -> str:
         header = self.headers.get("Authorization", "")
         if header.startswith("Bearer "):
-            return decode_token(header[7:])
+            bearer_token = header[7:]
+            try:
+                return session_user(bearer_token)
+            except APIError:
+                # Keep previously issued JWT API tokens working during migration.
+                return decode_token(bearer_token)
+        session_token = self.session_token()
+        if session_token:
+            return session_user(session_token)
+        raise APIError(401, "Missing session")
+
+    def session_token(self) -> str | None:
         cookies = SimpleCookie()
         try:
             cookies.load(self.headers.get("Cookie", ""))
         except Exception:
-            pass
+            return None
         session = cookies.get(SESSION_COOKIE_NAME)
-        if session:
-            return decode_token(session.value)
-        raise APIError(401, "Missing session")
+        return session.value if session else None
 
     def client_ip(self) -> str:
         forwarded = self.headers.get("X-Forwarded-For", "")
@@ -623,7 +755,12 @@ class PourLogHandler(BaseHTTPRequestHandler):
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
         try:
             if self.command == "GET" and path == "/health":
-                return self.respond({"ok": True})
+                with database() as conn:
+                    one(conn, "SELECT 1 ok")
+                backups = sorted(BACKUP_DIR.glob("pourlog-*.sqlite3"), reverse=True)
+                return self.respond(
+                    {"ok": True, "database": True, "backup": backups[0].name if backups else None}
+                )
             if self.command == "POST" and path == "/auth/register":
                 return self.register()
             if self.command == "POST" and path == "/auth/login":
@@ -632,10 +769,16 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 return self.verify_email()
             if self.command == "POST" and path == "/auth/logout":
                 return self.logout()
+            if self.command == "POST" and path == "/auth/forgot-password":
+                return self.forgot_password()
+            if self.command == "POST" and path == "/auth/reset-password":
+                return self.reset_password()
 
             user_id = self.authenticate()
             if self.command == "GET" and path == "/me":
                 return self.me(user_id)
+            if self.command == "DELETE" and path == "/me":
+                return self.delete_account(user_id)
             if self.command == "POST" and path == "/auth/resend-verification":
                 return self.resend_verification(user_id)
             if path == "/friends" and self.command == "GET":
@@ -721,7 +864,7 @@ class PourLogHandler(BaseHTTPRequestHandler):
         body = self.json_body()
         username = require_text(body, "username", minimum=3, maximum=30)
         email = require_text(body, "email")
-        password = require_text(body, "password", minimum=8)
+        password = require_text(body, "password", minimum=10, maximum=256)
         display_name = require_text(body, "displayName", maximum=60)
         if not re.fullmatch(r"[A-Za-z0-9_]+", username) or "@" not in email:
             raise APIError(400, "Invalid input")
@@ -739,8 +882,9 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 (user_id, username, email, hash_password(password), display_name),
             )
             verification_token = issue_email_verification(conn, user_id)
+            browser_session = issue_session(conn, user_id)
         email_sent = send_verification_email(email, display_name, verification_token)
-        auth_token = create_token(user_id)
+        auth_token = browser_session
         self.respond(
             {
                 "token": auth_token,
@@ -754,7 +898,7 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 "verificationEmailSent": email_sent,
             },
             201,
-            {"Set-Cookie": session_cookie(auth_token)},
+            {"Set-Cookie": session_cookie(browser_session)},
         )
 
     def login(self) -> None:
@@ -768,22 +912,74 @@ class PourLogHandler(BaseHTTPRequestHandler):
         check_rate_limit(account_key, 10, 900, record=False)
         with database() as conn:
             user = one(conn, "SELECT * FROM users WHERE username = ?", (username,))
-        if not user or not verify_password(password, user["password_hash"]):
+            if not user or not verify_password(password, user["password_hash"]):
+                user = None
+            else:
+                browser_session = issue_session(conn, user["id"])
+        if not user:
             check_rate_limit(ip_key, 30, 900)
             check_rate_limit(account_key, 10, 900)
             raise APIError(401, "Invalid username or password")
         clear_rate_limit(account_key)
-        auth_token = create_token(user["id"])
+        auth_token = browser_session
         self.respond(
             {
                 "token": auth_token,
                 "user": public_user(user),
             },
-            headers={"Set-Cookie": session_cookie(auth_token)},
+            headers={"Set-Cookie": session_cookie(browser_session)},
         )
 
     def logout(self) -> None:
+        token = self.session_token()
+        if token:
+            revoke_session(token)
+        header = self.headers.get("Authorization", "")
+        if header.startswith("Bearer ") and header[7:].count(".") != 2:
+            revoke_session(header[7:])
         self.respond({"ok": True}, headers={"Set-Cookie": session_cookie(clear=True)})
+
+    def forgot_password(self) -> None:
+        check_rate_limit(f"forgot-password:ip:{self.client_ip()}", 5, 3600)
+        email = require_text(self.json_body(), "email", maximum=254).casefold()
+        email_key = hashlib.sha256(email.encode()).hexdigest()
+        check_rate_limit(f"forgot-password:email:{email_key}", 3, 3600)
+        with database() as conn:
+            user = one(conn, "SELECT * FROM users WHERE email=?", (email,))
+            reset_token = issue_password_reset(conn, user["id"]) if user else None
+        if user and reset_token:
+            send_password_reset_email(user["email"], user["display_name"], reset_token)
+        self.respond(
+            {"ok": True, "message": "Kui konto leidub, saatsime parooli taastamise kirja."}
+        )
+
+    def reset_password(self) -> None:
+        check_rate_limit(f"reset-password:ip:{self.client_ip()}", 10, 3600)
+        body = self.json_body()
+        token = require_text(body, "token", minimum=20, maximum=256)
+        password = require_text(body, "password", minimum=10, maximum=256)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with database() as conn:
+            record = one(
+                conn,
+                "SELECT * FROM password_reset_tokens WHERE token_hash=?",
+                (token_hash,),
+            )
+            if not record or record["used_at"]:
+                raise APIError(400, "Parooli taastamise link ei kehti")
+            if datetime.fromisoformat(record["expires_at"]) <= datetime.now(timezone.utc):
+                raise APIError(400, "Parooli taastamise link on aegunud")
+            changed_at = utc_now()
+            conn.execute(
+                "UPDATE users SET password_hash=? WHERE id=?",
+                (hash_password(password), record["user_id"]),
+            )
+            conn.execute(
+                "UPDATE password_reset_tokens SET used_at=? WHERE id=?",
+                (changed_at, record["id"]),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (record["user_id"],))
+        self.respond({"ok": True})
 
     def verify_email(self) -> None:
         check_rate_limit(f"verify-email:ip:{self.client_ip()}", 20, 900)
@@ -831,6 +1027,40 @@ class PourLogHandler(BaseHTTPRequestHandler):
         if not user:
             raise APIError(404, "User not found")
         self.respond(public_user(user))
+
+    def delete_account(self, user_id: str) -> None:
+        body = self.json_body()
+        confirmation = require_text(body, "confirmation", maximum=30)
+        if confirmation != "KUSTUTA":
+            raise APIError(400, "Kinnituseks kirjuta KUSTUTA")
+        with database() as conn:
+            user = one(conn, "SELECT username FROM users WHERE id=?", (user_id,))
+            if not user:
+                raise APIError(404, "User not found")
+            affected_drinks = many(
+                conn, "SELECT DISTINCT drink_id FROM check_ins WHERE user_id=?", (user_id,)
+            )
+            conn.execute("DELETE FROM reactions WHERE user_id=?", (user_id,))
+            conn.execute("DELETE FROM comments WHERE user_id=?", (user_id,))
+            conn.execute("DELETE FROM messages WHERE sender_id=?", (user_id,))
+            conn.execute(
+                "DELETE FROM conversations WHERE user_a_id=? OR user_b_id=?",
+                (user_id, user_id),
+            )
+            conn.execute(
+                "DELETE FROM friendships WHERE requester_id=? OR addressee_id=?",
+                (user_id, user_id),
+            )
+            conn.execute("DELETE FROM business_members WHERE user_id=?", (user_id,))
+            conn.execute("UPDATE businesses SET claimed_by_id=NULL WHERE claimed_by_id=?", (user_id,))
+            conn.execute("UPDATE drinks SET created_by_id=NULL WHERE created_by_id=?", (user_id,))
+            conn.execute("DELETE FROM check_ins WHERE user_id=?", (user_id,))
+            conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+            for drink in affected_drinks:
+                recompute_drink(conn, drink["drink_id"])
+        self.respond(
+            {"deleted": True}, headers={"Set-Cookie": session_cookie(clear=True)}
+        )
 
     def friend_request(self, user_id: str) -> None:
         username = require_text(self.json_body(), "username")
@@ -1543,6 +1773,8 @@ class PourLogHandler(BaseHTTPRequestHandler):
 def run(host: str | None = None, port: int = PORT) -> None:
     host = host or os.environ.get("HOST", "0.0.0.0")
     init_db()
+    create_backup()
+    threading.Thread(target=backup_worker, daemon=True).start()
     server = ThreadingHTTPServer((host, port), PourLogHandler)
     print(f"PourLog API listening on http://{host}:{port}")
     try:
