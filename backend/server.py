@@ -65,6 +65,8 @@ ALLOWED_ORIGINS = {
 
 DB_LOCK = threading.RLock()
 VAPID_LOCK = threading.Lock()
+RATE_LIMIT_LOCK = threading.Lock()
+RATE_LIMITS: dict[str, list[float]] = {}
 DRINK_CATEGORIES = {"BEER", "WINE", "SPIRIT", "COCKTAIL", "OTHER"}
 BUSINESS_CATEGORIES = {"BAR", "RESTAURANT", "LIQUOR_STORE", "BREWERY", "WINERY", "OTHER"}
 VISIBILITIES = {"FRIENDS", "PRIVATE", "PUBLIC"}
@@ -84,6 +86,33 @@ def new_id(prefix: str) -> str:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def check_rate_limit(
+    key: str, limit: int, window_seconds: int, *, record: bool = True
+) -> None:
+    now = time.time()
+    cutoff = now - window_seconds
+    with RATE_LIMIT_LOCK:
+        attempts = [timestamp for timestamp in RATE_LIMITS.get(key, []) if timestamp > cutoff]
+        if len(attempts) >= limit:
+            retry_after = max(1, int(attempts[0] + window_seconds - now) + 1)
+            raise APIError(429, "Too many attempts. Please try again later.", retryAfter=retry_after)
+        if record:
+            attempts.append(now)
+        RATE_LIMITS[key] = attempts
+
+        # Keep the in-memory limiter bounded during long-running deployments.
+        if len(RATE_LIMITS) > 10_000:
+            stale_before = now - 86_400
+            for stored_key in list(RATE_LIMITS):
+                if not RATE_LIMITS[stored_key] or RATE_LIMITS[stored_key][-1] < stale_before:
+                    del RATE_LIMITS[stored_key]
+
+
+def clear_rate_limit(key: str) -> None:
+    with RATE_LIMIT_LOCK:
+        RATE_LIMITS.pop(key, None)
 
 
 def dict_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -551,6 +580,12 @@ class PourLogHandler(BaseHTTPRequestHandler):
             raise APIError(401, "Missing bearer token")
         return decode_token(header[7:])
 
+    def client_ip(self) -> str:
+        forwarded = self.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip()
+        return self.client_address[0]
+
     def _dispatch(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
@@ -649,6 +684,7 @@ class PourLogHandler(BaseHTTPRequestHandler):
             self.respond({"error": "Internal server error"}, 500)
 
     def register(self) -> None:
+        check_rate_limit(f"register:ip:{self.client_ip()}", 5, 3600)
         body = self.json_body()
         username = require_text(body, "username", minimum=3, maximum=30)
         email = require_text(body, "email")
@@ -690,10 +726,18 @@ class PourLogHandler(BaseHTTPRequestHandler):
         body = self.json_body()
         username = require_text(body, "username")
         password = require_text(body, "password")
+        ip_address = self.client_ip()
+        ip_key = f"login:ip:{ip_address}"
+        account_key = f"login:account:{username.casefold()}"
+        check_rate_limit(ip_key, 30, 900, record=False)
+        check_rate_limit(account_key, 10, 900, record=False)
         with database() as conn:
             user = one(conn, "SELECT * FROM users WHERE username = ?", (username,))
         if not user or not verify_password(password, user["password_hash"]):
+            check_rate_limit(ip_key, 30, 900)
+            check_rate_limit(account_key, 10, 900)
             raise APIError(401, "Invalid username or password")
+        clear_rate_limit(account_key)
         self.respond(
             {
                 "token": create_token(user["id"]),
@@ -702,6 +746,7 @@ class PourLogHandler(BaseHTTPRequestHandler):
         )
 
     def verify_email(self) -> None:
+        check_rate_limit(f"verify-email:ip:{self.client_ip()}", 20, 900)
         token = require_text(self.json_body(), "token", minimum=20, maximum=256)
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         with database() as conn:
@@ -727,6 +772,7 @@ class PourLogHandler(BaseHTTPRequestHandler):
         self.respond({"verified": True, "user": public_user(user)})
 
     def resend_verification(self, user_id: str) -> None:
+        check_rate_limit(f"resend-verification:user:{user_id}", 3, 3600)
         with database() as conn:
             user = one(conn, "SELECT * FROM users WHERE id=?", (user_id,))
             if not user:
