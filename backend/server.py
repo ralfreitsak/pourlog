@@ -21,6 +21,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,7 @@ VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@pourlog.app")
 APP_URL = os.environ.get("APP_URL", "http://localhost:3000").rstrip("/")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "PourLog <onboarding@resend.dev>")
+SESSION_COOKIE_NAME = "pourlog_session"
 APP_ORIGIN_PARTS = urlparse(APP_URL)
 APP_ORIGIN = f"{APP_ORIGIN_PARTS.scheme}://{APP_ORIGIN_PARTS.netloc}"
 ALLOWED_ORIGINS = {
@@ -236,6 +238,22 @@ def decode_token(token: str) -> str:
         return str(data["sub"])
     except Exception as exc:
         raise APIError(401, "Invalid or expired token") from exc
+
+
+def session_cookie(token: str = "", *, clear: bool = False) -> str:
+    parts = [
+        f"{SESSION_COOKIE_NAME}={token}",
+        "Path=/",
+        "HttpOnly",
+        "SameSite=None" if APP_ORIGIN_PARTS.scheme == "https" else "SameSite=Lax",
+    ]
+    if APP_ORIGIN_PARTS.scheme == "https":
+        parts.append("Secure")
+    if clear:
+        parts.extend(["Max-Age=0", "Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+    else:
+        parts.append("Max-Age=2592000")
+    return "; ".join(parts)
 
 
 def friend_ids(conn: sqlite3.Connection, user_id: str) -> list[str]:
@@ -541,6 +559,7 @@ class PourLogHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin", "").rstrip("/")
         if origin in ALLOWED_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
@@ -551,10 +570,14 @@ class PourLogHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
-    def respond(self, payload: Any = None, status: int = 200) -> None:
+    def respond(
+        self, payload: Any = None, status: int = 200, headers: dict[str, str] | None = None
+    ) -> None:
         data = b"" if status == 204 else json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(status)
         self._headers()
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if data:
@@ -576,9 +599,17 @@ class PourLogHandler(BaseHTTPRequestHandler):
 
     def authenticate(self) -> str:
         header = self.headers.get("Authorization", "")
-        if not header.startswith("Bearer "):
-            raise APIError(401, "Missing bearer token")
-        return decode_token(header[7:])
+        if header.startswith("Bearer "):
+            return decode_token(header[7:])
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except Exception:
+            pass
+        session = cookies.get(SESSION_COOKIE_NAME)
+        if session:
+            return decode_token(session.value)
+        raise APIError(401, "Missing session")
 
     def client_ip(self) -> str:
         forwarded = self.headers.get("X-Forwarded-For", "")
@@ -599,6 +630,8 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 return self.login()
             if self.command == "POST" and path == "/auth/verify-email":
                 return self.verify_email()
+            if self.command == "POST" and path == "/auth/logout":
+                return self.logout()
 
             user_id = self.authenticate()
             if self.command == "GET" and path == "/me":
@@ -707,9 +740,10 @@ class PourLogHandler(BaseHTTPRequestHandler):
             )
             verification_token = issue_email_verification(conn, user_id)
         email_sent = send_verification_email(email, display_name, verification_token)
+        auth_token = create_token(user_id)
         self.respond(
             {
-                "token": create_token(user_id),
+                "token": auth_token,
                 "user": {
                     "id": user_id,
                     "username": username,
@@ -720,6 +754,7 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 "verificationEmailSent": email_sent,
             },
             201,
+            {"Set-Cookie": session_cookie(auth_token)},
         )
 
     def login(self) -> None:
@@ -738,12 +773,17 @@ class PourLogHandler(BaseHTTPRequestHandler):
             check_rate_limit(account_key, 10, 900)
             raise APIError(401, "Invalid username or password")
         clear_rate_limit(account_key)
+        auth_token = create_token(user["id"])
         self.respond(
             {
-                "token": create_token(user["id"]),
+                "token": auth_token,
                 "user": public_user(user),
-            }
+            },
+            headers={"Set-Cookie": session_cookie(auth_token)},
         )
+
+    def logout(self) -> None:
+        self.respond({"ok": True}, headers={"Set-Cookie": session_cookie(clear=True)})
 
     def verify_email(self) -> None:
         check_rate_limit(f"verify-email:ip:{self.client_ip()}", 20, 900)

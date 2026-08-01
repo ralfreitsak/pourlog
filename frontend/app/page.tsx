@@ -100,8 +100,8 @@ function urlBase64ToArrayBuffer(value: string): ArrayBuffer {
 
 export default function Home() {
   const apiBase = DEFAULT_API;
-  const [token, setToken] = useState("");
   const [user, setUser] = useState<User | null>(null);
+  const [sessionChecked, setSessionChecked] = useState(false);
   const [tab, setTab] = useState("feed");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -113,9 +113,9 @@ export default function Home() {
     async <T,>(path: string, options: RequestInit = {}): Promise<T> => {
       const response = await fetch(`${apiBase}${path}`, {
         ...options,
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
           ...(options.headers || {}),
         },
       });
@@ -123,13 +123,12 @@ export default function Home() {
       if (!response.ok) throw new Error(payload?.error || "Midagi läks valesti");
       return payload as T;
     },
-    [apiBase, token],
+    [apiBase],
   );
 
   useEffect(() => {
-    const savedToken = localStorage.getItem("pourlog-token") || "";
+    localStorage.removeItem("pourlog-token");
     localStorage.removeItem("pourlog-api");
-    setToken(savedToken);
     const captureInstall = (event: Event) => {
       event.preventDefault();
       setInstallPrompt(event);
@@ -140,14 +139,11 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (!token) return;
     api<User>("/me")
       .then(setUser)
-      .catch(() => {
-        localStorage.removeItem("pourlog-token");
-        setToken("");
-      });
-  }, [token, api]);
+      .catch(() => setUser(null))
+      .finally(() => setSessionChecked(true));
+  }, [api]);
 
   useEffect(() => {
     if (verificationHandled.current) return;
@@ -184,15 +180,17 @@ export default function Home() {
     return () => window.clearInterval(timer);
   }, [user, api]);
 
-  function saveSession(nextToken: string, nextUser: User) {
-    localStorage.setItem("pourlog-token", nextToken);
-    setToken(nextToken);
+  function saveSession(nextUser: User) {
     setUser(nextUser);
+    setSessionChecked(true);
   }
 
-  function logout() {
-    localStorage.removeItem("pourlog-token");
-    setToken("");
+  async function logout() {
+    try {
+      await api("/auth/logout", { method: "POST" });
+    } catch {
+      // The local signed-in view is cleared even if the network is unavailable.
+    }
     setUser(null);
   }
 
@@ -218,7 +216,9 @@ export default function Home() {
   const markNotificationsRead = useCallback(() => setNotificationCount(0), []);
   const openFriends = useCallback(() => setTab("friends"), []);
 
-  if (!token || !user) {
+  if (!sessionChecked) return null;
+
+  if (!user) {
     return (
       <>
         {(notice || error) && (
@@ -497,7 +497,7 @@ function AuthScreen({
   onAuthenticated,
 }: {
   api: <T,>(path: string, options?: RequestInit) => Promise<T>;
-  onAuthenticated: (token: string, user: User) => void;
+  onAuthenticated: (user: User) => void;
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [form, setForm] = useState({
@@ -522,7 +522,7 @@ function AuthScreen({
             : form,
         ),
       });
-      onAuthenticated(result.token, result.user);
+      onAuthenticated(result.user);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Sisselogimine ebaõnnestus");
     } finally {
