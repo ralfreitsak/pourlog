@@ -6,4 +6,6 @@
 **/.wrangler/
 **/.env
 **/*.db
+**/*.sqlite3
+database-backups/
 **/*.log
