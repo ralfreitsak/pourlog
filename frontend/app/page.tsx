@@ -33,11 +33,13 @@ type FeedItem = {
   displayName: string;
   username: string;
   avatarUrl?: string;
+  hasAvatar?: boolean | number;
   drinkName: string;
   category: string;
   rating: number;
   note?: string;
   photoUrl?: string;
+  hasPhoto?: boolean | number;
   createdAt: string;
   reactionCount: number;
   commentCount: number;
@@ -61,6 +63,7 @@ type NotificationItem = {
 type Friend = { id: string; username: string; displayName: string };
 type UserSearchResult = Friend & {
   avatarUrl?: string;
+  hasAvatar?: boolean | number;
   bio?: string;
   relationship: "NONE" | "FRIEND" | "PENDING_SENT" | "PENDING_RECEIVED";
 };
@@ -69,6 +72,11 @@ type PublicProfile = UserSearchResult & {
   relationship: UserSearchResult["relationship"] | "SELF";
   stats: { checkInCount: number; avgRating: number };
   posts: FeedItem[];
+};
+type FeedResponse = {
+  items: FeedItem[];
+  hasMore: boolean;
+  nextOffset: number;
 };
 type Incoming = {
   friendship_id: string;
@@ -94,11 +102,27 @@ function Stars({ value, compact = false }: { value: number; compact?: boolean })
   );
 }
 
-function Avatar({ user, large = false }: { user: { displayName: string; avatarUrl?: string }; large?: boolean }) {
+function Avatar({
+  user,
+  large = false,
+}: {
+  user: {
+    id?: string;
+    userId?: string;
+    displayName: string;
+    avatarUrl?: string;
+    hasAvatar?: boolean | number;
+  };
+  large?: boolean;
+}) {
+  const avatarUserId = user.userId || user.id;
+  const source = user.avatarUrl || (user.hasAvatar && avatarUserId
+    ? `/api/users/${avatarUserId}/avatar`
+    : "");
   return (
     <div className={large ? "profile-avatar" : "mini-avatar"}>
-      {user.avatarUrl
-        ? <img src={user.avatarUrl} alt={`${user.displayName} profiilipilt`} />
+      {source
+        ? <img src={source} alt={`${user.displayName} profiilipilt`} loading="lazy" decoding="async" />
         : user.displayName.slice(0, 1)}
     </div>
   );
@@ -725,18 +749,41 @@ function Feed({
   const [comments, setComments] = useState<Record<string, Comment[]>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextOffset, setNextOffset] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const load = useCallback(() => {
     Promise.all([
-      api<FeedItem[]>("/feed"),
+      api<FeedResponse | FeedItem[]>("/feed?page=1&limit=10&offset=0"),
       api<{ displayName: string; checkInCount: number }[]>("/leaderboard"),
     ]).then(([feed, leaders]) => {
-      setItems(feed);
+      const page = Array.isArray(feed)
+        ? { items: feed, hasMore: false, nextOffset: feed.length }
+        : feed;
+      setItems(page.items);
+      setHasMore(page.hasMore);
+      setNextOffset(page.nextOffset);
       setLeaderboard(leaders);
     });
   }, [api]);
 
   useEffect(load, [load]);
+
+  async function loadMore() {
+    setLoadingMore(true);
+    onError("");
+    try {
+      const page = await api<FeedResponse>(`/feed?page=1&limit=10&offset=${nextOffset}`);
+      setItems((current) => [...(current || []), ...page.items]);
+      setHasMore(page.hasMore);
+      setNextOffset(page.nextOffset);
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Postituste laadimine ebaõnnestus");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   async function like(checkinId: string) {
     const isLiked = Boolean(items?.find((item) => item.id === checkinId)?.likedByMe);
@@ -888,7 +935,14 @@ function Feed({
                 </div>
                 <span className="category-tag">{CATEGORY_LABELS[item.category] || item.category}</span>
               </div>
-              {item.photoUrl && <img src={item.photoUrl} alt={`${item.drinkName} foto`} />}
+              {(item.hasPhoto || item.photoUrl) && (
+                <img
+                  src={item.photoUrl || `/api/checkins/${item.id}/photo`}
+                  alt={`${item.drinkName} foto`}
+                  loading="lazy"
+                  decoding="async"
+                />
+              )}
               <div className="feed-body">
                 <div className="drink-title-row">
                   <h3>{item.drinkName}</h3>
@@ -959,6 +1013,11 @@ function Feed({
             </article>
           ))}
         </div>
+        {items !== null && hasMore && (
+          <button className="load-more-button" onClick={loadMore} disabled={loadingMore}>
+            {loadingMore ? "Laen…" : "Laadi rohkem"}
+          </button>
+        )}
       </div>
 
       <aside className="side-card">
@@ -1004,7 +1063,7 @@ function LogDrink({
         image.onload = () => resolve();
         image.onerror = () => reject(new Error("Pilti ei saanud avada"));
       });
-      const maxEdge = 1280;
+      const maxEdge = 960;
       const scale = Math.min(1, maxEdge / Math.max(image.width, image.height));
       const canvas = document.createElement("canvas");
       canvas.width = Math.round(image.width * scale);
@@ -1012,7 +1071,7 @@ function LogDrink({
       const context = canvas.getContext("2d");
       if (!context) throw new Error("Pilti ei saanud töödelda");
       context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      setPhotoUrl(canvas.toDataURL("image/jpeg", 0.78));
+      setPhotoUrl(canvas.toDataURL("image/jpeg", 0.7));
       URL.revokeObjectURL(objectUrl);
     } catch (caught) {
       onError(caught instanceof Error ? caught.message : "Pildi lisamine ebaõnnestus");
@@ -1078,7 +1137,7 @@ function LogDrink({
       ) : (
         <>
           <div className="photo-review">
-            <img src={photoUrl} alt="Lisatava joogi foto" />
+            <img src={photoUrl} alt="Lisatava joogi foto" decoding="async" />
             <label className="retake-button">
               Tee uus pilt
               <input type="file" accept="image/*" capture="environment" onChange={handlePhoto} />
@@ -1294,7 +1353,14 @@ function Friends({
           {!selected.posts.length && <div className="empty-card">Nähtavaid postitusi pole.</div>}
           {selected.posts.map((post) => (
             <article className="profile-post" key={post.id}>
-              {post.photoUrl && <img src={post.photoUrl} alt={`${post.drinkName} foto`} />}
+              {(post.hasPhoto || post.photoUrl) && (
+                <img
+                  src={post.photoUrl || `/api/checkins/${post.id}/photo`}
+                  alt={`${post.drinkName} foto`}
+                  loading="lazy"
+                  decoding="async"
+                />
+              )}
               <div><strong>{post.drinkName}</strong><Stars value={post.rating} compact /></div>
               {post.note && <p>{post.note}</p>}
             </article>

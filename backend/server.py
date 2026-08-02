@@ -6,6 +6,7 @@ Run with: python server.py
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import html
@@ -149,6 +150,7 @@ def init_db() -> None:
         if not migration:
             conn.execute("UPDATE users SET email_verified_at=NULL")
             conn.execute("INSERT INTO app_migrations(name) VALUES(?)", (migration_name,))
+        conn.execute("PRAGMA optimize")
         conn.commit()
     finally:
         conn.close()
@@ -703,7 +705,11 @@ class SipsterHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._dispatch()
 
-    def _headers(self, content_type: str = "application/json; charset=utf-8") -> None:
+    def _headers(
+        self,
+        content_type: str = "application/json; charset=utf-8",
+        cache_control: str = "no-store",
+    ) -> None:
         self.send_header("Content-Type", content_type)
         origin = self.headers.get("Origin", "").rstrip("/")
         if origin in ALLOWED_ORIGINS:
@@ -712,7 +718,7 @@ class SipsterHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
@@ -731,6 +737,30 @@ class SipsterHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if data:
             self.wfile.write(data)
+
+    def respond_image(self, data_url: str | None) -> None:
+        if not data_url:
+            raise APIError(404, "Image not found")
+        match = re.fullmatch(r"data:(image/(?:jpeg|png|webp));base64,(.+)", data_url, re.DOTALL)
+        if not match:
+            raise APIError(404, "Image not found")
+        try:
+            image_data = base64.b64decode(match.group(2), validate=True)
+        except (binascii.Error, ValueError, TypeError) as exc:
+            raise APIError(404, "Image not found") from exc
+        etag = f'"{hashlib.sha256(image_data).hexdigest()}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self._headers(match.group(1), "private, max-age=0, must-revalidate")
+            self.send_header("ETag", etag)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self._headers(match.group(1), "private, max-age=0, must-revalidate")
+        self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(image_data)))
+        self.end_headers()
+        self.wfile.write(image_data)
 
     def json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
@@ -825,6 +855,9 @@ class SipsterHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/users/([^/]+)/block", path)
             if match and self.command in {"POST", "DELETE"}:
                 return self.block_user(user_id, match.group(1))
+            match = re.fullmatch(r"/users/([^/]+)/avatar", path)
+            if match and self.command == "GET":
+                return self.user_avatar(user_id, match.group(1))
             match = re.fullmatch(r"/users/([^/]+)", path)
             if match and self.command == "GET":
                 return self.get_user_profile(user_id, match.group(1))
@@ -862,6 +895,9 @@ class SipsterHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/checkins/([^/]+)/rate", path)
             if match and self.command == "PATCH":
                 return self.rate_checkin(user_id, match.group(1))
+            match = re.fullmatch(r"/checkins/([^/]+)/photo", path)
+            if match and self.command == "GET":
+                return self.checkin_photo(user_id, match.group(1))
             match = re.fullmatch(r"/checkins/([^/]+)/(reactions|comments)", path)
             if match:
                 return self.social(user_id, match.group(1), match.group(2))
@@ -1122,7 +1158,8 @@ class SipsterHandler(BaseHTTPRequestHandler):
         with database() as conn:
             rows = many(
                 conn,
-                """SELECT u.id,u.username,u.display_name displayName,u.avatar_url avatarUrl,
+                """SELECT u.id,u.username,u.display_name displayName,
+                          (u.avatar_url IS NOT NULL) hasAvatar,
                           u.bio,
                           CASE
                             WHEN f.status='ACCEPTED' THEN 'FRIEND'
@@ -1177,7 +1214,8 @@ class SipsterHandler(BaseHTTPRequestHandler):
                 visibility_clause = "c.visibility='PUBLIC'"
             posts = many(
                 conn,
-                f"""SELECT c.id,c.user_id userId,c.rating,c.note,c.photo_url photoUrl,
+                f"""SELECT c.id,c.user_id userId,c.rating,c.note,
+                           (c.photo_url IS NOT NULL) hasPhoto,
                            c.visibility,c.created_at createdAt,d.name drinkName,d.category,
                            (SELECT COUNT(*) FROM reactions WHERE check_in_id=c.id) reactionCount,
                            (SELECT COUNT(*) FROM comments WHERE check_in_id=c.id) commentCount,
@@ -1198,6 +1236,8 @@ class SipsterHandler(BaseHTTPRequestHandler):
         profile = public_user(target)
         profile.pop("email", None)
         profile.pop("emailVerified", None)
+        profile.pop("avatarUrl", None)
+        profile["hasAvatar"] = bool(target.get("avatar_url"))
         profile.update({"relationship": relationship, "stats": stats, "posts": posts})
         self.respond(profile)
 
@@ -1205,13 +1245,21 @@ class SipsterHandler(BaseHTTPRequestHandler):
         with database() as conn:
             rows = many(
                 conn,
-                """SELECT u.id,u.username,u.display_name displayName,u.avatar_url avatarUrl,
+                """SELECT u.id,u.username,u.display_name displayName,
+                          (u.avatar_url IS NOT NULL) hasAvatar,
                           b.created_at createdAt
                    FROM blocks b JOIN users u ON u.id=b.blocked_id
                    WHERE b.blocker_id=? ORDER BY b.created_at DESC""",
                 (user_id,),
             )
         self.respond(rows)
+
+    def user_avatar(self, user_id: str, target_id: str) -> None:
+        with database() as conn:
+            target = one(conn, "SELECT id,avatar_url FROM users WHERE id=?", (target_id,))
+            if not target or users_blocked(conn, user_id, target_id):
+                raise APIError(404, "Profile image not found")
+        self.respond_image(target.get("avatar_url"))
 
     def block_user(self, user_id: str, target_id: str) -> None:
         if target_id == user_id:
@@ -1443,7 +1491,8 @@ class SipsterHandler(BaseHTTPRequestHandler):
         with database() as conn:
             rows = many(
                 conn,
-                """SELECT u.id, u.username, u.display_name displayName
+                """SELECT u.id,u.username,u.display_name displayName,
+                          (u.avatar_url IS NOT NULL) hasAvatar
                    FROM friendships f
                    JOIN users u ON u.id=CASE WHEN f.requester_id=? THEN f.addressee_id ELSE f.requester_id END
                    WHERE (f.requester_id=? OR f.addressee_id=?) AND f.status='ACCEPTED'
@@ -1672,6 +1721,12 @@ class SipsterHandler(BaseHTTPRequestHandler):
             raise APIError(404, "Checkin not found")
         self.respond(row)
 
+    def checkin_photo(self, user_id: str, checkin_id: str) -> None:
+        with database() as conn:
+            require_checkin_access(conn, user_id, checkin_id)
+            checkin = one(conn, "SELECT photo_url FROM check_ins WHERE id=?", (checkin_id,))
+        self.respond_image(checkin.get("photo_url") if checkin else None)
+
     def update_checkin(self, user_id: str, checkin_id: str) -> None:
         body = self.json_body()
         if not any(key in body for key in ("rating", "note", "visibility")):
@@ -1887,21 +1942,31 @@ class SipsterHandler(BaseHTTPRequestHandler):
         raise APIError(404, "Not found")
 
     def feed(self, user_id: str, query: dict[str, str]) -> None:
+        paginated = query.get("page") == "1"
         try:
-            limit = min(max(int(query.get("limit", "30")), 1), 100)
+            default_limit = "10" if paginated else "30"
+            limit = min(max(int(query.get("limit", default_limit)), 1), 30)
+            offset = (
+                min(max(int(query.get("offset", "0")), 0), 10_000)
+                if paginated
+                else 0
+            )
         except ValueError:
-            limit = 30
+            limit, offset = (10, 0) if paginated else (30, 0)
         with database() as conn:
             circle = [
                 candidate
                 for candidate in [user_id, *friend_ids(conn, user_id)]
                 if candidate == user_id or not users_blocked(conn, user_id, candidate)
             ]
+            photo_column = "(c.photo_url IS NOT NULL) hasPhoto" if paginated else "c.photo_url photoUrl"
+            avatar_column = "(u.avatar_url IS NOT NULL) hasAvatar" if paginated else "u.avatar_url avatarUrl"
             rows = many(
                 conn,
-                f"""SELECT c.id,c.user_id userId,c.rating,c.note,c.photo_url photoUrl,c.status,
+                f"""SELECT c.id,c.user_id userId,c.rating,c.note,{photo_column},c.status,
                            c.visibility,c.created_at createdAt,u.display_name displayName,u.username,
-                           u.avatar_url avatarUrl,d.id drinkId,d.name drinkName,d.category,
+                           {avatar_column},
+                           d.id drinkId,d.name drinkName,d.category,
                            (SELECT COUNT(*) FROM reactions WHERE check_in_id=c.id) reactionCount,
                            (SELECT COUNT(*) FROM comments WHERE check_in_id=c.id) commentCount,
                            EXISTS(SELECT 1 FROM reactions mine
@@ -1910,10 +1975,16 @@ class SipsterHandler(BaseHTTPRequestHandler):
                     JOIN drinks d ON d.id=c.drink_id
                     WHERE c.user_id IN ({placeholders(circle)})
                       AND c.visibility!='PRIVATE' AND c.status='RATED'
-                    ORDER BY c.created_at DESC LIMIT ?""",
-                tuple([user_id] + circle + [limit]),
+                    ORDER BY c.created_at DESC,c.id DESC LIMIT ? OFFSET ?""",
+                tuple([user_id] + circle + [limit + 1 if paginated else limit, offset]),
             )
-        self.respond(rows)
+        if not paginated:
+            return self.respond(rows)
+        has_more = len(rows) > limit
+        page = rows[:limit]
+        self.respond(
+            {"items": page, "hasMore": has_more, "nextOffset": offset + len(page)}
+        )
 
     def leaderboard(self, user_id: str) -> None:
         with database() as conn:

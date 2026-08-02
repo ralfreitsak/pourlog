@@ -195,6 +195,8 @@ h3 { letter-spacing: -0.4px; }
 .leader-row em { font-style: normal; font-size: 11px; color: var(--amber-dark); font-weight: 800; }
 
 .feed-list { display: grid; gap: 20px; }
+.load-more-button { display: block; margin: 20px auto 0; border: 1px solid var(--line); border-radius: 99px; padding: 12px 20px; background: var(--white); font-size: 12px; font-weight: 900; cursor: pointer; }
+.load-more-button:disabled { opacity: .55; cursor: wait; }
 .feed-card { border-radius: 24px; overflow: hidden; }
 .feed-card > img { width: 100%; max-height: 460px; object-fit: cover; display: block; background: var(--cream); }
 .feed-person { padding: 18px 20px; display: flex; align-items: center; gap: 11px; }

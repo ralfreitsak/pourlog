@@ -1,4 +1,4 @@
-const CACHE = "sipster-v1";
+const CACHE = "sipster-v2";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -21,6 +21,7 @@ self.addEventListener("fetch", (event) => {
   if (
     event.request.method !== "GET"
     || url.origin !== self.location.origin
+    || url.pathname.startsWith("/api/")
     || event.request.headers.has("Authorization")
     || !cacheableDestinations.has(event.request.destination)
   ) return;

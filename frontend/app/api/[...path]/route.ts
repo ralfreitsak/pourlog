@@ -10,7 +10,7 @@ async function proxy(request: Request): Promise<Response> {
   const upstreamUrl = `${API_URL}${upstreamPath}${incomingUrl.search}`;
   const headers = new Headers();
 
-  for (const name of ["authorization", "content-type", "cookie"]) {
+  for (const name of ["authorization", "content-type", "cookie", "accept", "if-none-match"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
@@ -26,9 +26,11 @@ async function proxy(request: Request): Promise<Response> {
   });
 
   const responseHeaders = new Headers({
-    "Cache-Control": "no-store",
+    "Cache-Control": upstream.headers.get("cache-control") || "no-store",
     "Content-Type": upstream.headers.get("content-type") || "application/json; charset=utf-8",
   });
+  const etag = upstream.headers.get("etag");
+  if (etag) responseHeaders.set("ETag", etag);
   const setCookie = upstream.headers.get("set-cookie");
   if (setCookie) responseHeaders.set("Set-Cookie", setCookie);
 
