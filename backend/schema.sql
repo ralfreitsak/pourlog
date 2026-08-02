@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   display_name TEXT NOT NULL,
   avatar_url TEXT,
+  bio TEXT,
+  drink_preferences TEXT,
   email_verified_at TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -55,6 +57,14 @@ CREATE TABLE IF NOT EXISTS friendships (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   responded_at TEXT,
   UNIQUE(requester_id, addressee_id)
+);
+
+CREATE TABLE IF NOT EXISTS blocks (
+  blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(blocker_id, blocked_id),
+  CHECK(blocker_id != blocked_id)
 );
 
 CREATE TABLE IF NOT EXISTS drinks (
@@ -121,6 +131,17 @@ CREATE TABLE IF NOT EXISTS comments (
   user_id TEXT NOT NULL REFERENCES users(id),
   body TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY,
+  reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  check_in_id TEXT REFERENCES check_ins(id) ON DELETE SET NULL,
+  reported_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'OPEN',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CHECK(check_in_id IS NOT NULL OR reported_user_id IS NOT NULL)
 );
 
 CREATE TABLE IF NOT EXISTS notifications (
@@ -191,3 +212,5 @@ CREATE INDEX IF NOT EXISTS idx_email_verification_user ON email_verification_tok
 CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, expires_at);
 CREATE INDEX IF NOT EXISTS idx_rate_limits_key ON rate_limit_attempts(key, attempted_at);
+CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked_id, blocker_id);
+CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at DESC);

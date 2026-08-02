@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
 type User = {
   id: string;
@@ -8,6 +8,9 @@ type User = {
   email?: string;
   displayName: string;
   emailVerified?: boolean;
+  avatarUrl?: string;
+  bio?: string;
+  drinkPreferences?: string[];
 };
 
 type Drink = {
@@ -26,8 +29,10 @@ type Drink = {
 
 type FeedItem = {
   id: string;
+  userId: string;
   displayName: string;
   username: string;
+  avatarUrl?: string;
   drinkName: string;
   category: string;
   rating: number;
@@ -37,6 +42,7 @@ type FeedItem = {
   reactionCount: number;
   commentCount: number;
   likedByMe: boolean | number;
+  visibility: "PUBLIC" | "FRIENDS" | "PRIVATE";
 };
 
 type Reaction = { emoji: string; displayName: string };
@@ -53,6 +59,17 @@ type NotificationItem = {
 };
 
 type Friend = { id: string; username: string; displayName: string };
+type UserSearchResult = Friend & {
+  avatarUrl?: string;
+  bio?: string;
+  relationship: "NONE" | "FRIEND" | "PENDING_SENT" | "PENDING_RECEIVED";
+};
+type PublicProfile = UserSearchResult & {
+  drinkPreferences: string[];
+  relationship: UserSearchResult["relationship"] | "SELF";
+  stats: { checkInCount: number; avgRating: number };
+  posts: FeedItem[];
+};
 type Incoming = {
   friendship_id: string;
   username: string;
@@ -74,6 +91,16 @@ function Stars({ value, compact = false }: { value: number; compact?: boolean })
       <strong>{Number(value).toFixed(1)}</strong>
       <span>★</span>
     </span>
+  );
+}
+
+function Avatar({ user, large = false }: { user: { displayName: string; avatarUrl?: string }; large?: boolean }) {
+  return (
+    <div className={large ? "profile-avatar" : "mini-avatar"}>
+      {user.avatarUrl
+        ? <img src={user.avatarUrl} alt={`${user.displayName} profiilipilt`} />
+        : user.displayName.slice(0, 1)}
+    </div>
   );
 }
 
@@ -272,7 +299,9 @@ export default function Home() {
             {notificationCount > 0 && <strong>{notificationCount > 99 ? "99+" : notificationCount}</strong>}
           </button>
           <button className="avatar" onClick={() => setTab("profile")} aria-label="Ava profiil">
-            {user.displayName.slice(0, 1).toUpperCase()}
+            {user.avatarUrl
+              ? <img src={user.avatarUrl} alt="Sinu profiilipilt" />
+              : user.displayName.slice(0, 1).toUpperCase()}
           </button>
         </div>
       </header>
@@ -309,7 +338,7 @@ export default function Home() {
           />
         )}
         {tab === "store" && <Store api={api} />}
-        {tab === "friends" && <Friends api={api} onError={setError} />}
+        {tab === "friends" && <Friends api={api} onError={setError} onNotice={setNotice} />}
         {tab === "notifications" && (
           <Notifications
             api={api}
@@ -320,6 +349,10 @@ export default function Home() {
         {tab === "profile" && (
           <Profile
             user={user}
+            api={api}
+            onUserUpdated={setUser}
+            onNotice={setNotice}
+            onError={setError}
             onInstall={installApp}
             onLogout={logout}
             onDeleteAccount={deleteAccount}
@@ -770,6 +803,60 @@ function Feed({
     }
   }
 
+  async function editPost(item: FeedItem) {
+    const note = window.prompt("Muuda postituse teksti", item.note || "");
+    if (note === null) return;
+    const ratingText = window.prompt("Muuda hinnangut (1–5)", String(item.rating));
+    if (ratingText === null) return;
+    const rating = Number(ratingText.replace(",", "."));
+    if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+      onError("Hinnang peab olema 1 kuni 5.");
+      return;
+    }
+    const visibility = window.prompt(
+      "Nähtavus: PUBLIC, FRIENDS või PRIVATE",
+      item.visibility || "FRIENDS",
+    )?.toUpperCase();
+    if (!visibility) return;
+    if (!["PUBLIC", "FRIENDS", "PRIVATE"].includes(visibility)) {
+      onError("Nähtavus peab olema PUBLIC, FRIENDS või PRIVATE.");
+      return;
+    }
+    try {
+      await api(`/checkins/${item.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ note, rating, visibility }),
+      });
+      load();
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Postituse muutmine ebaõnnestus");
+    }
+  }
+
+  async function deletePost(item: FeedItem) {
+    if (!window.confirm(`Kas kustutada postitus „${item.drinkName}“?`)) return;
+    try {
+      await api(`/checkins/${item.id}`, { method: "DELETE" });
+      setItems((current) => current?.filter((row) => row.id !== item.id) || current);
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Postituse kustutamine ebaõnnestus");
+    }
+  }
+
+  async function reportPost(item: FeedItem) {
+    const reason = window.prompt("Miks soovid sellest postitusest teatada?");
+    if (!reason?.trim()) return;
+    try {
+      await api("/reports", {
+        method: "POST",
+        body: JSON.stringify({ checkInId: item.id, reason: reason.trim() }),
+      });
+      window.alert("Aitäh. Teade on salvestatud ülevaatamiseks.");
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Teatamine ebaõnnestus");
+    }
+  }
+
   return (
     <div className="page-grid">
       <div>
@@ -794,7 +881,7 @@ function Feed({
           {items?.map((item) => (
             <article className="feed-card" key={item.id}>
               <div className="feed-person">
-                <div className="mini-avatar">{item.displayName.slice(0, 1)}</div>
+                <Avatar user={item} />
                 <div>
                   <strong>{item.displayName}</strong>
                   <span>@{item.username} · {timeAgo(item.createdAt)}</span>
@@ -826,6 +913,14 @@ function Feed({
                   >
                     Vasta {item.commentCount || ""}
                   </button>
+                  {item.userId === user.id ? (
+                    <>
+                      <button onClick={() => editPost(item)}>Muuda</button>
+                      <button className="danger-link" onClick={() => deletePost(item)}>Kustuta</button>
+                    </>
+                  ) : (
+                    <button className="subtle-link" onClick={() => reportPost(item)}>Teata</button>
+                  )}
                 </div>
                 {openComments === item.id && (
                   <div className="comments-panel">
@@ -1080,13 +1175,17 @@ function Store({ api }: { api: <T,>(path: string, options?: RequestInit) => Prom
 function Friends({
   api,
   onError,
+  onNotice,
 }: {
   api: <T,>(path: string, options?: RequestInit) => Promise<T>;
   onError: (message: string) => void;
+  onNotice: (message: string) => void;
 }) {
   const [friends, setFriends] = useState<Friend[]>([]);
   const [incoming, setIncoming] = useState<Incoming[]>([]);
-  const [username, setUsername] = useState("");
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<UserSearchResult[]>([]);
+  const [selected, setSelected] = useState<PublicProfile | null>(null);
   const [status, setStatus] = useState("");
 
   const load = useCallback(async () => {
@@ -1098,18 +1197,30 @@ function Friends({
     setIncoming(requests);
   }, [api]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const refresh = async () => load();
+    void refresh();
+  }, [load]);
 
-  async function send(event: FormEvent) {
-    event.preventDefault();
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (query.trim().length < 2) return setResults([]);
+      api<UserSearchResult[]>(`/users/search?q=${encodeURIComponent(query.trim())}`)
+        .then(setResults)
+        .catch((caught) => onError(caught instanceof Error ? caught.message : "Otsing ebaõnnestus"));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [api, onError, query]);
+
+  async function send(username: string) {
     try {
       const result = await api<{ status: string }>("/friends/requests", {
         method: "POST",
         body: JSON.stringify({ username }),
       });
       setStatus(result.status === "ACCEPTED" ? "Olete nüüd sõbrad!" : "Sõbrakutse saadetud.");
-      setUsername("");
       load();
+      if (selected?.username === username) await openProfile(username);
     } catch (caught) {
       onError(caught instanceof Error ? caught.message : "Kutse saatmine ebaõnnestus");
     }
@@ -1120,15 +1231,98 @@ function Friends({
     load();
   }
 
+  async function openProfile(username: string) {
+    try {
+      setSelected(await api<PublicProfile>(`/users/${encodeURIComponent(username)}`));
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Profiili laadimine ebaõnnestus");
+    }
+  }
+
+  async function reportUser(profile: PublicProfile) {
+    const reason = window.prompt(`Miks soovid kasutajast @${profile.username} teatada?`);
+    if (!reason?.trim()) return;
+    await api("/reports", {
+      method: "POST",
+      body: JSON.stringify({ reportedUserId: profile.id, reason: reason.trim() }),
+    });
+    onNotice("Teade on salvestatud ülevaatamiseks.");
+  }
+
+  async function blockUser(profile: PublicProfile) {
+    if (!window.confirm(`Kas blokeerida @${profile.username}? Te ei näe enam teineteise sisu.`)) return;
+    await api(`/users/${profile.id}/block`, { method: "POST" });
+    setSelected(null);
+    setResults((current) => current.filter((row) => row.id !== profile.id));
+    load();
+    onNotice(`@${profile.username} on blokeeritud.`);
+  }
+
+  if (selected) {
+    return (
+      <div className="narrow-page">
+        <button className="back-button" onClick={() => setSelected(null)}>← Tagasi otsingusse</button>
+        <div className="public-profile-head">
+          <Avatar user={selected} large />
+          <div>
+            <p className="eyebrow">KASUTAJA PROFIIL</p>
+            <h2>{selected.displayName}</h2>
+            <span>@{selected.username}</span>
+          </div>
+        </div>
+        {selected.bio && <p className="profile-bio">{selected.bio}</p>}
+        {!!selected.drinkPreferences?.length && (
+          <div className="preference-chips">
+            {selected.drinkPreferences.map((value) => <span key={value}>{value}</span>)}
+          </div>
+        )}
+        <div className="profile-stats">
+          <div><strong>{selected.stats.checkInCount}</strong><span>postitust</span></div>
+          <div><strong>{Number(selected.stats.avgRating).toFixed(1)}</strong><span>keskmine hinne</span></div>
+        </div>
+        <div className="profile-actions">
+          {selected.relationship === "NONE" && (
+            <button className="primary-button" onClick={() => send(selected.username)}>Lisa sõbraks</button>
+          )}
+          {selected.relationship === "PENDING_SENT" && <span>Sõbrakutse on ootel</span>}
+          {selected.relationship === "FRIEND" && <span>✓ Te olete sõbrad</span>}
+          <button className="outline-button" onClick={() => reportUser(selected)}>Teata kasutajast</button>
+          <button className="outline-button danger" onClick={() => blockUser(selected)}>Blokeeri</button>
+        </div>
+        <section className="friend-section">
+          <p className="eyebrow">VIIMASED POSTITUSED</p>
+          {!selected.posts.length && <div className="empty-card">Nähtavaid postitusi pole.</div>}
+          {selected.posts.map((post) => (
+            <article className="profile-post" key={post.id}>
+              {post.photoUrl && <img src={post.photoUrl} alt={`${post.drinkName} foto`} />}
+              <div><strong>{post.drinkName}</strong><Stars value={post.rating} compact /></div>
+              {post.note && <p>{post.note}</p>}
+            </article>
+          ))}
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div className="narrow-page">
       <p className="eyebrow">SINU INIMESED</p>
       <h2>Maitse on parem koos.</h2>
-      <p className="page-lead">Lisa sõber kasutajanime järgi ja näe tema hinnanguid oma voos.</p>
-      <form className="friend-search" onSubmit={send}>
-        <input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="@kasutajanimi" />
-        <button className="primary-button">Lisa</button>
-      </form>
+      <p className="page-lead">Otsi kasutajanime või nime järgi, vaata profiili ja lisa sõbraks.</p>
+      <div className="user-search">
+        <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Otsi kasutajat…" />
+        {!!results.length && (
+          <div className="user-results">
+            {results.map((result) => (
+              <button key={result.id} onClick={() => openProfile(result.username)}>
+                <Avatar user={result} />
+                <span><strong>{result.displayName}</strong><small>@{result.username}</small></span>
+                <em>{result.relationship === "FRIEND" ? "Sõber" : "Vaata"}</em>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
       {status && <p className="success-note">{status}</p>}
       {!!incoming.length && (
         <section className="friend-section">
@@ -1150,8 +1344,10 @@ function Friends({
         {!friends.length && <div className="empty-card">Sõpru pole veel lisatud.</div>}
         {friends.map((friend) => (
           <div className="friend-item" key={friend.id}>
-            <div className="mini-avatar">{friend.displayName.slice(0, 1)}</div>
-            <div><strong>{friend.displayName}</strong><span>@{friend.username}</span></div>
+            <Avatar user={friend} />
+            <button className="friend-profile-link" onClick={() => openProfile(friend.username)}>
+              <strong>{friend.displayName}</strong><span>@{friend.username}</span>
+            </button>
           </div>
         ))}
       </section>
@@ -1161,21 +1357,134 @@ function Friends({
 
 function Profile({
   user,
+  api,
+  onUserUpdated,
+  onNotice,
+  onError,
   onInstall,
   onLogout,
   onDeleteAccount,
 }: {
   user: User;
+  api: <T,>(path: string, options?: RequestInit) => Promise<T>;
+  onUserUpdated: (user: User) => void;
+  onNotice: (message: string) => void;
+  onError: (message: string) => void;
   onInstall: () => void;
   onLogout: () => void | Promise<void>;
   onDeleteAccount: () => void | Promise<void>;
 }) {
+  const [displayName, setDisplayName] = useState(user.displayName);
+  const [bio, setBio] = useState(user.bio || "");
+  const [preferences, setPreferences] = useState((user.drinkPreferences || []).join(", "));
+  const [avatarUrl, setAvatarUrl] = useState<string | undefined>(user.avatarUrl);
+  const [blockedUsers, setBlockedUsers] = useState<UserSearchResult[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api<UserSearchResult[]>("/blocks").then(setBlockedUsers).catch(() => undefined);
+  }, [api]);
+
+  async function prepareAvatar(file: File) {
+    try {
+      const objectUrl = URL.createObjectURL(file);
+      const image = new Image();
+      image.src = objectUrl;
+      await new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve();
+        image.onerror = () => reject(new Error("Pilti ei saanud avada"));
+      });
+      const size = 320;
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Pilti ei saanud töödelda");
+      const scale = Math.max(size / image.width, size / image.height);
+      const width = image.width * scale;
+      const height = image.height * scale;
+      context.drawImage(image, (size - width) / 2, (size - height) / 2, width, height);
+      setAvatarUrl(canvas.toDataURL("image/jpeg", 0.76));
+      URL.revokeObjectURL(objectUrl);
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Pildi töötlemine ebaõnnestus");
+    }
+  }
+
+  async function saveProfile(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    onError("");
+    try {
+      const nextUser = await api<User>("/me", {
+        method: "PATCH",
+        body: JSON.stringify({
+          displayName: displayName.trim(),
+          bio: bio.trim(),
+          avatarUrl: avatarUrl || "",
+          drinkPreferences: preferences
+            .split(",")
+            .map((value) => value.trim())
+            .filter(Boolean),
+        }),
+      });
+      onUserUpdated(nextUser);
+      onNotice("Profiil on salvestatud.");
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "Profiili salvestamine ebaõnnestus");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function unblock(target: UserSearchResult) {
+    await api(`/users/${target.id}/block`, { method: "DELETE" });
+    setBlockedUsers((current) => current.filter((row) => row.id !== target.id));
+    onNotice(`@${target.username} blokeering eemaldati.`);
+  }
+
   return (
     <div className="narrow-page">
       <div className="profile-head">
-        <div className="profile-avatar">{user.displayName.slice(0, 1)}</div>
+        <Avatar user={{ displayName, avatarUrl }} large />
         <div><p className="eyebrow">SINU PROFIIL</p><h2>{user.displayName}</h2><span>@{user.username}</span></div>
       </div>
+      <form className="profile-editor" onSubmit={saveProfile}>
+        <label className="avatar-picker">
+          Vaheta profiilipilti
+          <input type="file" accept="image/*" onChange={(event) => {
+            const file = event.target.files?.[0];
+            if (file) prepareAvatar(file);
+          }} />
+        </label>
+        {avatarUrl && <button type="button" className="text-button" onClick={() => setAvatarUrl(undefined)}>Eemalda pilt</button>}
+        <label>
+          Kuvanimi
+          <input maxLength={60} value={displayName} onChange={(event) => setDisplayName(event.target.value)} />
+        </label>
+        <label>
+          Bio
+          <textarea rows={4} maxLength={300} value={bio} onChange={(event) => setBio(event.target.value)} placeholder="Kirjuta paar sõna endast…" />
+        </label>
+        <label>
+          Joogieelistused <small>eralda komaga, kuni 8</small>
+          <input value={preferences} onChange={(event) => setPreferences(event.target.value)} placeholder="IPA, kuiv vein, kokteilid" />
+        </label>
+        <button className="primary-button" disabled={busy || !displayName.trim()}>
+          {busy ? "Salvestan…" : "Salvesta profiil"}
+        </button>
+      </form>
+      {!!blockedUsers.length && (
+        <div className="settings-card blocked-card">
+          <h3>Blokeeritud kasutajad</h3>
+          {blockedUsers.map((blocked) => (
+            <div className="blocked-row" key={blocked.id}>
+              <span>@{blocked.username}</span>
+              <button onClick={() => unblock(blocked)}>Eemalda blokeering</button>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="settings-card">
         <h3>Rakendus</h3>
         <button className="settings-row" onClick={onInstall}><span>Paigalda PourLog äpina</span><strong>→</strong></button>

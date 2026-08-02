@@ -138,6 +138,10 @@ def init_db() -> None:
         user_columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
         if "email_verified_at" not in user_columns:
             conn.execute("ALTER TABLE users ADD COLUMN email_verified_at TEXT")
+        if "bio" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN bio TEXT")
+        if "drink_preferences" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN drink_preferences TEXT")
         migration_name = "require_existing_email_verification_20260801"
         migration = conn.execute(
             "SELECT name FROM app_migrations WHERE name=?", (migration_name,)
@@ -336,6 +340,20 @@ def friend_ids(conn: sqlite3.Connection, user_id: str) -> list[str]:
     return [row["friend_id"] for row in rows]
 
 
+def users_blocked(
+    conn: sqlite3.Connection, first_user_id: str, second_user_id: str
+) -> bool:
+    return bool(
+        one(
+            conn,
+            """SELECT 1 blocked FROM blocks
+               WHERE (blocker_id=? AND blocked_id=?)
+                  OR (blocker_id=? AND blocked_id=?)""",
+            (first_user_id, second_user_id, second_user_id, first_user_id),
+        )
+    )
+
+
 def require_checkin_access(
     conn: sqlite3.Connection, user_id: str, checkin_id: str
 ) -> dict[str, Any]:
@@ -348,6 +366,8 @@ def require_checkin_access(
         raise APIError(404, "Checkin not found")
     if checkin["user_id"] == user_id:
         return checkin
+    if users_blocked(conn, user_id, checkin["user_id"]):
+        raise APIError(404, "Checkin not found")
     if checkin["status"] != "RATED":
         raise APIError(404, "Checkin not found")
     if checkin["visibility"] == "PUBLIC":
@@ -537,12 +557,18 @@ def membership(conn: sqlite3.Connection, business_id: str, user_id: str) -> dict
 
 
 def public_user(row: dict[str, Any]) -> dict[str, Any]:
+    try:
+        preferences = json.loads(row.get("drink_preferences") or "[]")
+    except (json.JSONDecodeError, TypeError):
+        preferences = []
     return {
         "id": row["id"],
         "username": row["username"],
         "email": row.get("email"),
         "displayName": row["display_name"],
         "avatarUrl": row.get("avatar_url"),
+        "bio": row.get("bio") or "",
+        "drinkPreferences": preferences if isinstance(preferences, list) else [],
         "emailVerified": bool(row.get("email_verified_at")),
     }
 
@@ -777,6 +803,8 @@ class PourLogHandler(BaseHTTPRequestHandler):
             user_id = self.authenticate()
             if self.command == "GET" and path == "/me":
                 return self.me(user_id)
+            if self.command == "PATCH" and path == "/me":
+                return self.update_me(user_id)
             if self.command == "DELETE" and path == "/me":
                 return self.delete_account(user_id)
             if self.command == "POST" and path == "/auth/resend-verification":
@@ -787,6 +815,19 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 return self.friend_request(user_id)
             if path == "/friends/requests/incoming" and self.command == "GET":
                 return self.incoming_requests(user_id)
+            if path == "/users/search" and self.command == "GET":
+                return self.search_users(user_id, query)
+            if path == "/blocks" and self.command == "GET":
+                return self.get_blocks(user_id)
+            if path == "/reports" and self.command == "POST":
+                return self.create_report(user_id)
+
+            match = re.fullmatch(r"/users/([^/]+)/block", path)
+            if match and self.command in {"POST", "DELETE"}:
+                return self.block_user(user_id, match.group(1))
+            match = re.fullmatch(r"/users/([^/]+)", path)
+            if match and self.command == "GET":
+                return self.get_user_profile(user_id, match.group(1))
 
             if path == "/notifications" and self.command == "GET":
                 return self.notifications(user_id)
@@ -825,8 +866,13 @@ class PourLogHandler(BaseHTTPRequestHandler):
             if match:
                 return self.social(user_id, match.group(1), match.group(2))
             match = re.fullmatch(r"/checkins/([^/]+)", path)
-            if match and self.command == "GET":
-                return self.get_checkin(user_id, match.group(1))
+            if match:
+                if self.command == "GET":
+                    return self.get_checkin(user_id, match.group(1))
+                if self.command == "PATCH":
+                    return self.update_checkin(user_id, match.group(1))
+                if self.command == "DELETE":
+                    return self.delete_checkin(user_id, match.group(1))
 
             if path == "/conversations" and self.command == "GET":
                 return self.get_conversations(user_id)
@@ -1028,6 +1074,201 @@ class PourLogHandler(BaseHTTPRequestHandler):
             raise APIError(404, "User not found")
         self.respond(public_user(user))
 
+    def update_me(self, user_id: str) -> None:
+        body = self.json_body()
+        display_name = optional_text(body, "displayName", 60)
+        bio = optional_text(body, "bio", 300)
+        avatar_url = body.get("avatarUrl")
+        if avatar_url is not None:
+            if avatar_url == "":
+                avatar_url = None
+            elif not isinstance(avatar_url, str) or not avatar_url.startswith("data:image/jpeg;base64,"):
+                raise APIError(400, "Invalid profile image")
+            elif len(avatar_url) > 700_000:
+                raise APIError(413, "Profile image is too large")
+        preferences = body.get("drinkPreferences")
+        if preferences is not None:
+            if (
+                not isinstance(preferences, list)
+                or len(preferences) > 8
+                or any(not isinstance(value, str) or not value.strip() or len(value.strip()) > 30 for value in preferences)
+            ):
+                raise APIError(400, "Invalid drink preferences")
+            preferences = list(dict.fromkeys(value.strip() for value in preferences))
+        if not any(key in body for key in ("displayName", "bio", "avatarUrl", "drinkPreferences")):
+            raise APIError(400, "Nothing to update")
+        with database() as conn:
+            current = one(conn, "SELECT * FROM users WHERE id=?", (user_id,))
+            if not current:
+                raise APIError(404, "User not found")
+            conn.execute(
+                """UPDATE users SET display_name=?,bio=?,avatar_url=?,drink_preferences=?
+                   WHERE id=?""",
+                (
+                    display_name if "displayName" in body else current["display_name"],
+                    bio if "bio" in body else current.get("bio"),
+                    avatar_url if "avatarUrl" in body else current.get("avatar_url"),
+                    json.dumps(preferences, ensure_ascii=False) if preferences is not None else current.get("drink_preferences"),
+                    user_id,
+                ),
+            )
+            updated = one(conn, "SELECT * FROM users WHERE id=?", (user_id,))
+        self.respond(public_user(updated))
+
+    def search_users(self, user_id: str, query: dict[str, str]) -> None:
+        term = query.get("q", "").strip()
+        if len(term) < 2:
+            return self.respond([])
+        with database() as conn:
+            rows = many(
+                conn,
+                """SELECT u.id,u.username,u.display_name displayName,u.avatar_url avatarUrl,
+                          u.bio,
+                          CASE
+                            WHEN f.status='ACCEPTED' THEN 'FRIEND'
+                            WHEN f.requester_id=? AND f.status='PENDING' THEN 'PENDING_SENT'
+                            WHEN f.addressee_id=? AND f.status='PENDING' THEN 'PENDING_RECEIVED'
+                            ELSE 'NONE'
+                          END relationship
+                   FROM users u
+                   LEFT JOIN friendships f ON
+                     ((f.requester_id=? AND f.addressee_id=u.id)
+                       OR (f.addressee_id=? AND f.requester_id=u.id))
+                     AND f.status IN ('PENDING','ACCEPTED')
+                   WHERE u.id!=?
+                     AND (u.username LIKE ? COLLATE NOCASE OR u.display_name LIKE ? COLLATE NOCASE)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM blocks b
+                       WHERE (b.blocker_id=? AND b.blocked_id=u.id)
+                          OR (b.blocker_id=u.id AND b.blocked_id=?))
+                   ORDER BY CASE WHEN u.username LIKE ? COLLATE NOCASE THEN 0 ELSE 1 END,
+                            u.display_name
+                   LIMIT 20""",
+                (
+                    user_id, user_id, user_id, user_id, user_id,
+                    f"%{term}%", f"%{term}%", user_id, user_id, f"{term}%",
+                ),
+            )
+        self.respond(rows)
+
+    def get_user_profile(self, user_id: str, username: str) -> None:
+        with database() as conn:
+            target = one(conn, "SELECT * FROM users WHERE username=?", (username,))
+            if not target or users_blocked(conn, user_id, target["id"]):
+                raise APIError(404, "User not found")
+            friendship = one(
+                conn,
+                """SELECT requester_id,addressee_id,status FROM friendships
+                   WHERE (requester_id=? AND addressee_id=?)
+                      OR (requester_id=? AND addressee_id=?)""",
+                (user_id, target["id"], target["id"], user_id),
+            )
+            if target["id"] == user_id:
+                relationship = "SELF"
+                visibility_clause = "1=1"
+            elif friendship and friendship["status"] == "ACCEPTED":
+                relationship = "FRIEND"
+                visibility_clause = "c.visibility IN ('PUBLIC','FRIENDS')"
+            else:
+                relationship = (
+                    "PENDING_SENT" if friendship and friendship["requester_id"] == user_id
+                    else "PENDING_RECEIVED" if friendship else "NONE"
+                )
+                visibility_clause = "c.visibility='PUBLIC'"
+            posts = many(
+                conn,
+                f"""SELECT c.id,c.user_id userId,c.rating,c.note,c.photo_url photoUrl,
+                           c.visibility,c.created_at createdAt,d.name drinkName,d.category,
+                           (SELECT COUNT(*) FROM reactions WHERE check_in_id=c.id) reactionCount,
+                           (SELECT COUNT(*) FROM comments WHERE check_in_id=c.id) commentCount,
+                           EXISTS(SELECT 1 FROM reactions mine
+                                  WHERE mine.check_in_id=c.id AND mine.user_id=?) likedByMe
+                    FROM check_ins c JOIN drinks d ON d.id=c.drink_id
+                    WHERE c.user_id=? AND c.status='RATED' AND {visibility_clause}
+                    ORDER BY c.created_at DESC LIMIT 12""",
+                (user_id, target["id"]),
+            )
+            stats = one(
+                conn,
+                f"""SELECT COUNT(*) checkInCount,COALESCE(AVG(c.rating),0) avgRating
+                    FROM check_ins c WHERE c.user_id=? AND c.status='RATED'
+                      AND {visibility_clause}""",
+                (target["id"],),
+            )
+        profile = public_user(target)
+        profile.pop("email", None)
+        profile.pop("emailVerified", None)
+        profile.update({"relationship": relationship, "stats": stats, "posts": posts})
+        self.respond(profile)
+
+    def get_blocks(self, user_id: str) -> None:
+        with database() as conn:
+            rows = many(
+                conn,
+                """SELECT u.id,u.username,u.display_name displayName,u.avatar_url avatarUrl,
+                          b.created_at createdAt
+                   FROM blocks b JOIN users u ON u.id=b.blocked_id
+                   WHERE b.blocker_id=? ORDER BY b.created_at DESC""",
+                (user_id,),
+            )
+        self.respond(rows)
+
+    def block_user(self, user_id: str, target_id: str) -> None:
+        if target_id == user_id:
+            raise APIError(400, "Can't block yourself")
+        with database() as conn:
+            if not one(conn, "SELECT id FROM users WHERE id=?", (target_id,)):
+                raise APIError(404, "User not found")
+            if self.command == "DELETE":
+                conn.execute(
+                    "DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?",
+                    (user_id, target_id),
+                )
+                return self.respond(status=204)
+            conn.execute(
+                "INSERT OR IGNORE INTO blocks(blocker_id,blocked_id) VALUES(?,?)",
+                (user_id, target_id),
+            )
+            conn.execute(
+                """DELETE FROM friendships
+                   WHERE (requester_id=? AND addressee_id=?)
+                      OR (requester_id=? AND addressee_id=?)""",
+                (user_id, target_id, target_id, user_id),
+            )
+            conn.execute(
+                """DELETE FROM notifications
+                   WHERE (user_id=? AND actor_id=?) OR (user_id=? AND actor_id=?)""",
+                (user_id, target_id, target_id, user_id),
+            )
+        self.respond({"blocked": True})
+
+    def create_report(self, user_id: str) -> None:
+        check_rate_limit(f"report:user:{user_id}", 10, 3600)
+        body = self.json_body()
+        checkin_id = optional_text(body, "checkInId", 80)
+        reported_user_id = optional_text(body, "reportedUserId", 80)
+        reason = require_text(body, "reason", minimum=3, maximum=500)
+        if not checkin_id and not reported_user_id:
+            raise APIError(400, "Choose a post or user to report")
+        with database() as conn:
+            if checkin_id:
+                checkin = require_checkin_access(conn, user_id, checkin_id)
+                if checkin["user_id"] == user_id:
+                    raise APIError(400, "Can't report your own post")
+                reported_user_id = checkin["user_id"]
+            elif reported_user_id:
+                if reported_user_id == user_id:
+                    raise APIError(400, "Can't report yourself")
+                if not one(conn, "SELECT id FROM users WHERE id=?", (reported_user_id,)):
+                    raise APIError(404, "User not found")
+            report_id = new_id("rpt")
+            conn.execute(
+                """INSERT INTO reports(id,reporter_id,check_in_id,reported_user_id,reason)
+                   VALUES(?,?,?,?,?)""",
+                (report_id, user_id, checkin_id, reported_user_id, reason),
+            )
+        self.respond({"id": report_id, "status": "OPEN"}, 201)
+
     def delete_account(self, user_id: str) -> None:
         body = self.json_body()
         confirmation = require_text(body, "confirmation", maximum=30)
@@ -1070,6 +1311,8 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 raise APIError(404, "No user with that username")
             if target["id"] == user_id:
                 raise APIError(400, "Can't friend yourself")
+            if users_blocked(conn, user_id, target["id"]):
+                raise APIError(404, "No user with that username")
             reverse = one(
                 conn,
                 "SELECT * FROM friendships WHERE requester_id = ? AND addressee_id = ?",
@@ -1417,8 +1660,9 @@ class PourLogHandler(BaseHTTPRequestHandler):
             require_checkin_access(conn, user_id, checkin_id)
             row = one(
                 conn,
-                """SELECT c.id,c.photo_url photoUrl,c.rating,c.note,c.status,c.visibility,
+                """SELECT c.id,c.user_id userId,c.photo_url photoUrl,c.rating,c.note,c.status,c.visibility,
                           c.created_at createdAt,u.display_name displayName,u.username,
+                          u.avatar_url avatarUrl,
                           d.id drinkId,d.name drinkName,d.category
                    FROM check_ins c JOIN users u ON u.id=c.user_id
                    JOIN drinks d ON d.id=c.drink_id WHERE c.id=?""",
@@ -1427,6 +1671,62 @@ class PourLogHandler(BaseHTTPRequestHandler):
         if not row:
             raise APIError(404, "Checkin not found")
         self.respond(row)
+
+    def update_checkin(self, user_id: str, checkin_id: str) -> None:
+        body = self.json_body()
+        if not any(key in body for key in ("rating", "note", "visibility")):
+            raise APIError(400, "Nothing to update")
+        rating = body.get("rating")
+        if "rating" in body and (
+            not isinstance(rating, (int, float)) or isinstance(rating, bool) or not 1 <= rating <= 5
+        ):
+            raise APIError(400, "rating (1-5) required")
+        note = optional_text(body, "note", 500) if "note" in body else None
+        visibility = body.get("visibility")
+        if "visibility" in body and visibility not in VISIBILITIES:
+            raise APIError(400, "Invalid visibility")
+        with database() as conn:
+            checkin = one(
+                conn,
+                "SELECT * FROM check_ins WHERE id=? AND user_id=?",
+                (checkin_id, user_id),
+            )
+            if not checkin:
+                raise APIError(404, "Checkin not found")
+            next_rating = rating if "rating" in body else checkin["rating"]
+            conn.execute(
+                """UPDATE check_ins SET rating=?,note=?,visibility=?,status='RATED',
+                          rated_at=COALESCE(rated_at,?) WHERE id=?""",
+                (
+                    next_rating,
+                    note if "note" in body else checkin["note"],
+                    visibility if "visibility" in body else checkin["visibility"],
+                    utc_now(),
+                    checkin_id,
+                ),
+            )
+            recompute_drink(conn, checkin["drink_id"])
+        self.respond(
+            {
+                "id": checkin_id,
+                "rating": next_rating,
+                "note": note if "note" in body else checkin["note"],
+                "visibility": visibility if "visibility" in body else checkin["visibility"],
+            }
+        )
+
+    def delete_checkin(self, user_id: str, checkin_id: str) -> None:
+        with database() as conn:
+            checkin = one(
+                conn,
+                "SELECT drink_id FROM check_ins WHERE id=? AND user_id=?",
+                (checkin_id, user_id),
+            )
+            if not checkin:
+                raise APIError(404, "Checkin not found")
+            conn.execute("DELETE FROM check_ins WHERE id=?", (checkin_id,))
+            recompute_drink(conn, checkin["drink_id"])
+        self.respond(status=204)
 
     def social(self, user_id: str, checkin_id: str, kind: str) -> None:
         with database() as conn:
@@ -1515,6 +1815,8 @@ class PourLogHandler(BaseHTTPRequestHandler):
                 raise APIError(404, "No user with that username")
             if target["id"] == user_id:
                 raise APIError(400, "Can't start a conversation with yourself")
+            if users_blocked(conn, user_id, target["id"]):
+                raise APIError(404, "No user with that username")
             user_a, user_b = sorted((user_id, target["id"]))
             existing = one(
                 conn,
@@ -1558,6 +1860,13 @@ class PourLogHandler(BaseHTTPRequestHandler):
             )
             if not conversation:
                 raise APIError(404, "Conversation not found")
+            other_user_id = (
+                conversation["user_b_id"]
+                if conversation["user_a_id"] == user_id
+                else conversation["user_a_id"]
+            )
+            if users_blocked(conn, user_id, other_user_id):
+                raise APIError(404, "Conversation not found")
             if self.command == "GET":
                 return self.respond(
                     many(
@@ -1583,11 +1892,16 @@ class PourLogHandler(BaseHTTPRequestHandler):
         except ValueError:
             limit = 30
         with database() as conn:
-            circle = [user_id, *friend_ids(conn, user_id)]
+            circle = [
+                candidate
+                for candidate in [user_id, *friend_ids(conn, user_id)]
+                if candidate == user_id or not users_blocked(conn, user_id, candidate)
+            ]
             rows = many(
                 conn,
-                f"""SELECT c.id,c.rating,c.note,c.photo_url photoUrl,c.status,c.created_at createdAt,
-                           u.display_name displayName,u.username,d.id drinkId,d.name drinkName,d.category,
+                f"""SELECT c.id,c.user_id userId,c.rating,c.note,c.photo_url photoUrl,c.status,
+                           c.visibility,c.created_at createdAt,u.display_name displayName,u.username,
+                           u.avatar_url avatarUrl,d.id drinkId,d.name drinkName,d.category,
                            (SELECT COUNT(*) FROM reactions WHERE check_in_id=c.id) reactionCount,
                            (SELECT COUNT(*) FROM comments WHERE check_in_id=c.id) commentCount,
                            EXISTS(SELECT 1 FROM reactions mine
