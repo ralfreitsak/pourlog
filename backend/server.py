@@ -392,6 +392,50 @@ def placeholders(values: list[Any]) -> str:
     return ",".join("?" for _ in values)
 
 
+def home_feed_page(
+    conn: sqlite3.Connection, user_id: str, limit: int = 10, offset: int = 0
+) -> dict[str, Any]:
+    circle = [
+        candidate
+        for candidate in [user_id, *friend_ids(conn, user_id)]
+        if candidate == user_id or not users_blocked(conn, user_id, candidate)
+    ]
+    rows = many(
+        conn,
+        f"""SELECT c.id,c.user_id userId,c.rating,c.note,
+                   (c.photo_url IS NOT NULL) hasPhoto,c.status,
+                   c.visibility,c.created_at createdAt,u.display_name displayName,u.username,
+                   (u.avatar_url IS NOT NULL) hasAvatar,
+                   d.id drinkId,d.name drinkName,d.category,
+                   (SELECT COUNT(*) FROM reactions WHERE check_in_id=c.id) reactionCount,
+                   (SELECT COUNT(*) FROM comments WHERE check_in_id=c.id) commentCount,
+                   EXISTS(SELECT 1 FROM reactions mine
+                          WHERE mine.check_in_id=c.id AND mine.user_id=?) likedByMe
+            FROM check_ins c JOIN users u ON u.id=c.user_id
+            JOIN drinks d ON d.id=c.drink_id
+            WHERE c.user_id IN ({placeholders(circle)})
+              AND c.visibility!='PRIVATE' AND c.status='RATED'
+            ORDER BY c.created_at DESC,c.id DESC LIMIT ? OFFSET ?""",
+        tuple([user_id] + circle + [limit + 1, offset]),
+    )
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    return {"items": page, "hasMore": has_more, "nextOffset": offset + len(page)}
+
+
+def leaderboard_data(conn: sqlite3.Connection, user_id: str) -> list[dict[str, Any]]:
+    circle = [user_id, *friend_ids(conn, user_id)]
+    return many(
+        conn,
+        f"""SELECT u.id,u.display_name displayName,COUNT(c.id) checkInCount,
+                   AVG(c.rating) avgRatingGiven
+            FROM users u LEFT JOIN check_ins c ON c.user_id=u.id AND c.status='RATED'
+            WHERE u.id IN ({placeholders(circle)})
+            GROUP BY u.id,u.display_name ORDER BY checkInCount DESC""",
+        tuple(circle),
+    )
+
+
 def recompute_drink(conn: sqlite3.Connection, drink_id: str) -> None:
     aggregate = one(
         conn,
@@ -831,6 +875,8 @@ class SipsterHandler(BaseHTTPRequestHandler):
                 return self.reset_password()
 
             user_id = self.authenticate()
+            if self.command == "GET" and path == "/bootstrap":
+                return self.bootstrap(user_id)
             if self.command == "GET" and path == "/me":
                 return self.me(user_id)
             if self.command == "PATCH" and path == "/me":
@@ -1109,6 +1155,27 @@ class SipsterHandler(BaseHTTPRequestHandler):
         if not user:
             raise APIError(404, "User not found")
         self.respond(public_user(user))
+
+    def bootstrap(self, user_id: str) -> None:
+        with database() as conn:
+            user = one(conn, "SELECT * FROM users WHERE id=?", (user_id,))
+            if not user:
+                raise APIError(404, "User not found")
+            feed = home_feed_page(conn, user_id)
+            leaderboard = leaderboard_data(conn, user_id)
+            unread = one(
+                conn,
+                "SELECT COUNT(*) count FROM notifications WHERE user_id=? AND read_at IS NULL",
+                (user_id,),
+            )
+        self.respond(
+            {
+                "user": public_user(user),
+                "feed": feed,
+                "leaderboard": leaderboard,
+                "notificationCount": unread["count"] if unread else 0,
+            }
+        )
 
     def update_me(self, user_id: str) -> None:
         body = self.json_body()
@@ -1953,14 +2020,18 @@ class SipsterHandler(BaseHTTPRequestHandler):
             )
         except ValueError:
             limit, offset = (10, 0) if paginated else (30, 0)
+        if paginated:
+            with database() as conn:
+                page = home_feed_page(conn, user_id, limit, offset)
+            return self.respond(page)
         with database() as conn:
             circle = [
                 candidate
                 for candidate in [user_id, *friend_ids(conn, user_id)]
                 if candidate == user_id or not users_blocked(conn, user_id, candidate)
             ]
-            photo_column = "(c.photo_url IS NOT NULL) hasPhoto" if paginated else "c.photo_url photoUrl"
-            avatar_column = "(u.avatar_url IS NOT NULL) hasAvatar" if paginated else "u.avatar_url avatarUrl"
+            photo_column = "c.photo_url photoUrl"
+            avatar_column = "u.avatar_url avatarUrl"
             rows = many(
                 conn,
                 f"""SELECT c.id,c.user_id userId,c.rating,c.note,{photo_column},c.status,
@@ -1976,28 +2047,13 @@ class SipsterHandler(BaseHTTPRequestHandler):
                     WHERE c.user_id IN ({placeholders(circle)})
                       AND c.visibility!='PRIVATE' AND c.status='RATED'
                     ORDER BY c.created_at DESC,c.id DESC LIMIT ? OFFSET ?""",
-                tuple([user_id] + circle + [limit + 1 if paginated else limit, offset]),
+                tuple([user_id] + circle + [limit, offset]),
             )
-        if not paginated:
-            return self.respond(rows)
-        has_more = len(rows) > limit
-        page = rows[:limit]
-        self.respond(
-            {"items": page, "hasMore": has_more, "nextOffset": offset + len(page)}
-        )
+        self.respond(rows)
 
     def leaderboard(self, user_id: str) -> None:
         with database() as conn:
-            circle = [user_id, *friend_ids(conn, user_id)]
-            rows = many(
-                conn,
-                f"""SELECT u.id,u.display_name displayName,COUNT(c.id) checkInCount,
-                           AVG(c.rating) avgRatingGiven
-                    FROM users u LEFT JOIN check_ins c ON c.user_id=u.id AND c.status='RATED'
-                    WHERE u.id IN ({placeholders(circle)})
-                    GROUP BY u.id,u.display_name ORDER BY checkInCount DESC""",
-                tuple(circle),
-            )
+            rows = leaderboard_data(conn, user_id)
         self.respond(rows)
 
     def create_business(self, user_id: str) -> None:

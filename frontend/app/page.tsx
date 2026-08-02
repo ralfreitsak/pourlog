@@ -78,6 +78,12 @@ type FeedResponse = {
   hasMore: boolean;
   nextOffset: number;
 };
+type HomeBootstrap = {
+  user: User;
+  feed: FeedResponse;
+  leaderboard: { displayName: string; checkInCount: number }[];
+  notificationCount: number;
+};
 type Incoming = {
   friendship_id: string;
   username: string;
@@ -159,6 +165,9 @@ export default function Home() {
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [notificationCount, setNotificationCount] = useState(0);
   const verificationHandled = useRef(false);
+  const initialHome = useRef<HomeBootstrap | null>(null);
+  const bootstrapFeedConsumed = useRef(false);
+  const skipInitialNotificationRefresh = useRef(false);
 
   const api = useCallback(
     async <T,>(path: string, options: RequestInit = {}): Promise<T> => {
@@ -190,8 +199,14 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    api<User>("/me")
-      .then(setUser)
+    api<HomeBootstrap>("/bootstrap")
+      .then((result) => {
+        initialHome.current = result;
+        bootstrapFeedConsumed.current = false;
+        skipInitialNotificationRefresh.current = true;
+        setNotificationCount(result.notificationCount);
+        setUser(result.user);
+      })
       .catch(() => setUser(null))
       .finally(() => setSessionChecked(true));
   }, [api]);
@@ -226,12 +241,18 @@ export default function Home() {
         .then((rows) => setNotificationCount(rows.filter((row) => !row.readAt).length))
         .catch(() => undefined);
     };
-    refresh();
+    if (skipInitialNotificationRefresh.current) {
+      skipInitialNotificationRefresh.current = false;
+    } else {
+      refresh();
+    }
     const timer = window.setInterval(refresh, 30_000);
     return () => window.clearInterval(timer);
   }, [user, api]);
 
   function saveSession(nextUser: User) {
+    initialHome.current = null;
+    bootstrapFeedConsumed.current = true;
     setUser(nextUser);
     setSessionChecked(true);
   }
@@ -243,6 +264,7 @@ export default function Home() {
       // The local signed-in view is cleared even if the network is unavailable.
     }
     setUser(null);
+    initialHome.current = null;
   }
 
   async function deleteAccount() {
@@ -260,6 +282,8 @@ export default function Home() {
         body: JSON.stringify({ confirmation }),
       });
       setUser(null);
+      initialHome.current = null;
+      bootstrapFeedConsumed.current = true;
       setNotice("Sinu konto ja andmed on kustutatud.");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Konto kustutamine ebaõnnestus");
@@ -287,6 +311,9 @@ export default function Home() {
 
   const markNotificationsRead = useCallback(() => setNotificationCount(0), []);
   const openFriends = useCallback(() => setTab("friends"), []);
+  const consumeBootstrapFeed = useCallback(() => {
+    bootstrapFeedConsumed.current = true;
+  }, []);
 
   if (!sessionChecked) return null;
 
@@ -348,7 +375,14 @@ export default function Home() {
           </div>
         )}
         {tab === "feed" && (
-          <Feed api={api} user={user} onLog={() => setTab("log")} onError={setError} />
+          <Feed
+            api={api}
+            user={user}
+            initialData={bootstrapFeedConsumed.current ? null : initialHome.current}
+            onInitialDataUsed={consumeBootstrapFeed}
+            onLog={() => setTab("log")}
+            onError={setError}
+          />
         )}
         {tab === "log" && (
           <LogDrink
@@ -735,22 +769,27 @@ function AuthScreen({
 function Feed({
   api,
   user,
+  initialData,
+  onInitialDataUsed,
   onLog,
   onError,
 }: {
   api: <T,>(path: string, options?: RequestInit) => Promise<T>;
   user: User;
+  initialData: HomeBootstrap | null;
+  onInitialDataUsed: () => void;
   onLog: () => void;
   onError: (message: string) => void;
 }) {
-  const [items, setItems] = useState<FeedItem[] | null>(null);
-  const [leaderboard, setLeaderboard] = useState<{ displayName: string; checkInCount: number }[]>([]);
+  const startedWithInitialData = useRef(Boolean(initialData));
+  const [items, setItems] = useState<FeedItem[] | null>(initialData?.feed.items ?? null);
+  const [leaderboard, setLeaderboard] = useState<{ displayName: string; checkInCount: number }[]>(initialData?.leaderboard ?? []);
   const [openComments, setOpenComments] = useState<string | null>(null);
   const [comments, setComments] = useState<Record<string, Comment[]>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
-  const [hasMore, setHasMore] = useState(false);
-  const [nextOffset, setNextOffset] = useState(0);
+  const [hasMore, setHasMore] = useState(initialData?.feed.hasMore ?? false);
+  const [nextOffset, setNextOffset] = useState(initialData?.feed.nextOffset ?? 0);
   const [loadingMore, setLoadingMore] = useState(false);
 
   const load = useCallback(() => {
@@ -768,7 +807,13 @@ function Feed({
     });
   }, [api]);
 
-  useEffect(load, [load]);
+  useEffect(() => {
+    if (startedWithInitialData.current) {
+      onInitialDataUsed();
+      return;
+    }
+    load();
+  }, [load, onInitialDataUsed]);
 
   async function loadMore() {
     setLoadingMore(true);
