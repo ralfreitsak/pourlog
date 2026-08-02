@@ -283,8 +283,8 @@ export default function Home() {
   return (
     <main className="app-shell">
       <header className="topbar">
-        <button className="wordmark" onClick={() => setTab("feed")} aria-label="PourLog avaleht">
-          Pour<span>Log</span>
+        <button className="wordmark" onClick={() => setTab("feed")} aria-label="Sipsteri avaleht">
+          Sip<span>ster</span>
         </button>
         <div className="header-actions">
           <button className="install-button" onClick={installApp}>
@@ -426,7 +426,7 @@ function Notifications({
       const standalone = window.matchMedia("(display-mode: standalone)").matches
         || (navigator as Navigator & { standalone?: boolean }).standalone === true;
       if (!standalone && /iPhone|iPad|iPod/i.test(navigator.userAgent)) {
-        throw new Error("Ava PourLog avakuvale lisatud äpist ja proovi uuesti.");
+        throw new Error("Ava Sipster avakuvale lisatud äpist ja proovi uuesti.");
       }
       const permission = await Notification.requestPermission();
       if (permission !== "granted") {
@@ -502,10 +502,10 @@ function Notifications({
           </p>
           {pushMessage && <small>{pushMessage}</small>}
           {pushStatus === "denied" && !pushMessage && (
-            <small>Luba PourLogi teavitused iPhone'i Settings → Notifications alt.</small>
+            <small>Luba Sipsteri teavitused iPhone'i Settings → Notifications alt.</small>
           )}
           {pushStatus === "unsupported" && (
-            <small>iPhone'is lisa PourLog esmalt avakuvale ja ava äpp sealt.</small>
+            <small>iPhone'is lisa Sipster esmalt avakuvale ja ava äpp sealt.</small>
           )}
         </div>
         {pushStatus === "enabled" ? (
@@ -621,7 +621,7 @@ function AuthScreen({
   return (
     <main className="auth-page">
       <section className="auth-brand">
-        <div className="bottle-mark"><span>PL</span></div>
+        <div className="sip-mark" aria-hidden="true"><span /></div>
         <p className="eyebrow">SINU MAITSE. SINU INIMESED.</p>
         <h1>Jäta iga hea<br />valamine meelde.</h1>
         <p className="auth-intro">
@@ -634,7 +634,7 @@ function AuthScreen({
       </section>
 
       <section className="auth-panel">
-        <div className="auth-logo">Pour<span>Log</span></div>
+        <div className="auth-logo">Sip<span>ster</span></div>
         {(mode === "login" || mode === "register") ? (
           <div className="segmented">
             <button className={mode === "login" ? "active" : ""} onClick={() => setMode("login")}>
@@ -695,7 +695,7 @@ function AuthScreen({
           {error && <p className="form-error">{error}</p>}
           {message && <p className="form-success">{message}</p>}
           <button className="primary-button" disabled={busy}>
-            {busy ? "Oota…" : mode === "login" ? "Sisene PourLogi" : mode === "register" ? "Alusta logimist" : mode === "forgot" ? "Saada taastamislink" : "Muuda parool"}
+            {busy ? "Oota…" : mode === "login" ? "Sisene Sipsterisse" : mode === "register" ? "Alusta logimist" : mode === "forgot" ? "Saada taastamislink" : "Muuda parool"}
           </button>
           {mode === "login" && (
             <button className="text-button" type="button" onClick={() => { setMode("forgot"); setError(""); setMessage(""); }}>
@@ -871,7 +871,7 @@ function Feed({
         {items === null && <div className="empty-card">Laen sinu voogu…</div>}
         {items?.length === 0 && (
           <div className="empty-card hero-empty">
-            <span className="big-mark">PL</span>
+            <span className="sip-mark small" aria-hidden="true"><span /></span>
             <h3>Sinu esimene pour ootab.</h3>
             <p>Lisa jook ja anna sellele aus hinnang. Siia tekib sinu ja sõprade maitsevoog.</p>
             <button className="primary-button compact-button" onClick={onLog}>Logi esimene jook</button>
@@ -1065,7 +1065,7 @@ function LogDrink({
         <div className="camera-first">
           <div className="camera-frame" aria-hidden="true">
             <div className="camera-lens" />
-            <span>PL</span>
+            <span>S</span>
           </div>
           <h3>Alusta joogist pildiga.</h3>
           <p>Telefonis avaneb tagakaamera. Tee pilt nii, et pudel, purk või klaas jääb hästi näha.</p>
@@ -1487,7 +1487,7 @@ function Profile({
       )}
       <div className="settings-card">
         <h3>Rakendus</h3>
-        <button className="settings-row" onClick={onInstall}><span>Paigalda PourLog äpina</span><strong>→</strong></button>
+        <button className="settings-row" onClick={onInstall}><span>Paigalda Sipster äpina</span><strong>→</strong></button>
         <button className="settings-row danger" onClick={onLogout}><span>Logi välja</span><strong>→</strong></button>
         <button className="settings-row danger" onClick={onDeleteAccount}><span>Kustuta konto ja andmed</span><strong>×</strong></button>
       </div>

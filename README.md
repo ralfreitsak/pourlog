@@ -1,6 +1,6 @@
-# PourLog
+# Sipster
 
-PourLog koosneb kahest Railway teenusest:
+Sipster koosneb kahest Railway teenusest:
 
 - `backend/` — sõltuvusteta Python API ja SQLite andmebaas
 - `frontend/` — installitav veebirakendus
@@ -25,5 +25,5 @@ PourLog koosneb kahest Railway teenusest:
   - `NEXT_PUBLIC_API_URL=https://BACKENDI-DOMEEN.railway.app`
 - Networking: Generate Domain
 
-Pärast frontendi domeeni avamist saab PourLogi brauseri menüüst äpina
+Pärast frontendi domeeni avamist saab Sipsteri brauseri menüüst äpina
 paigaldada.

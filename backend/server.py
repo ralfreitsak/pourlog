@@ -1,4 +1,4 @@
-"""PourLog API rewritten from Express/PostgreSQL in dependency-free Python.
+"""Sipster API rewritten from Express/PostgreSQL in dependency-free Python.
 
 Run with: python server.py
 """
@@ -55,7 +55,7 @@ VAPID_KEY_PATH = Path(
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@pourlog.app")
 APP_URL = os.environ.get("APP_URL", "http://localhost:3000").rstrip("/")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
-EMAIL_FROM = os.environ.get("EMAIL_FROM", "PourLog <onboarding@resend.dev>")
+EMAIL_FROM = os.environ.get("EMAIL_FROM", "Sipster <onboarding@resend.dev>")
 SESSION_COOKIE_NAME = "pourlog_session"
 BACKUP_DIR = Path(os.environ.get("BACKUP_DIR", str(DATABASE_PATH.parent / "backups")))
 BACKUP_RETENTION = max(1, int(os.environ.get("BACKUP_RETENTION", "7")))
@@ -468,7 +468,7 @@ def deliver_push(notification_id: str) -> None:
             )
         payload = json.dumps(
             {
-                "title": "PourLog",
+                "title": "Sipster",
                 "body": push_message(notification),
                 "url": "/",
                 "tag": notification_id,
@@ -615,10 +615,10 @@ def send_verification_email(email: str, display_name: str, token: str) -> bool:
         {
             "from": EMAIL_FROM,
             "to": [email],
-            "subject": "Kinnita oma PourLogi e-post",
+            "subject": "Kinnita oma Sipsteri e-post",
             "html": (
                 f"<h2>Tere, {safe_name}!</h2>"
-                "<p>Vajuta allolevat nuppu, et kinnitada oma PourLogi konto e-post.</p>"
+                "<p>Vajuta allolevat nuppu, et kinnitada oma Sipsteri konto e-post.</p>"
                 f'<p><a href="{safe_url}" style="display:inline-block;padding:12px 18px;'
                 "background:#f1a61b;color:#171712;text-decoration:none;border-radius:10px;"
                 'font-weight:bold">Kinnita e-post</a></p>'
@@ -652,10 +652,10 @@ def send_password_reset_email(email: str, display_name: str, token: str) -> bool
         {
             "from": EMAIL_FROM,
             "to": [email],
-            "subject": "Taasta oma PourLogi parool",
+            "subject": "Taasta oma Sipsteri parool",
             "html": (
                 f"<h2>Tere, {safe_name}!</h2>"
-                "<p>Saime palve sinu PourLogi konto parooli muutmiseks.</p>"
+                "<p>Saime palve sinu Sipsteri konto parooli muutmiseks.</p>"
                 f'<p><a href="{safe_url}" style="display:inline-block;padding:12px 18px;'
                 "background:#f1a61b;color:#171712;text-decoration:none;border-radius:10px;"
                 'font-weight:bold">Määra uus parool</a></p>'
@@ -680,8 +680,8 @@ def send_password_reset_email(email: str, display_name: str, token: str) -> bool
         return False
 
 
-class PourLogHandler(BaseHTTPRequestHandler):
-    server_version = "PourLogPython/1.0"
+class SipsterHandler(BaseHTTPRequestHandler):
+    server_version = "SipsterPython/1.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write(f'{self.address_string()} - [{self.log_date_time_string()}] {fmt % args}\n')
@@ -2089,8 +2089,8 @@ def run(host: str | None = None, port: int = PORT) -> None:
     init_db()
     create_backup()
     threading.Thread(target=backup_worker, daemon=True).start()
-    server = ThreadingHTTPServer((host, port), PourLogHandler)
-    print(f"PourLog API listening on http://{host}:{port}")
+    server = ThreadingHTTPServer((host, port), SipsterHandler)
+    print(f"Sipster API listening on http://{host}:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

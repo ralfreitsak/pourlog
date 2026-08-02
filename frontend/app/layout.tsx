@@ -8,25 +8,25 @@ export async function generateMetadata(): Promise<Metadata> {
   const protocol = requestHeaders.get("x-forwarded-proto") || (host.startsWith("localhost") ? "http" : "https");
   const origin = `${protocol}://${host}`;
   return {
-    title: "PourLog — jäta iga hea pour meelde",
+    title: "Sipster — jäta iga hea lonks meelde",
     description: "Logi, hinda ja avasta jooke koos oma sõpradega.",
-    applicationName: "PourLog",
+    applicationName: "Sipster",
     manifest: "/manifest.webmanifest",
     appleWebApp: {
       capable: true,
       statusBarStyle: "black-translucent",
-      title: "PourLog",
+      title: "Sipster",
     },
     formatDetection: { telephone: false },
     openGraph: {
-      title: "PourLog",
-      description: "Jäta iga hea pour meelde.",
-      images: [{ url: `${origin}/og.png`, width: 1536, height: 904, alt: "PourLog" }],
+      title: "Sipster",
+      description: "Jäta iga hea lonks meelde.",
+      images: [{ url: `${origin}/og.png`, width: 1536, height: 904, alt: "Sipster" }],
     },
     twitter: {
       card: "summary_large_image",
-      title: "PourLog",
-      description: "Jäta iga hea pour meelde.",
+      title: "Sipster",
+      description: "Jäta iga hea lonks meelde.",
       images: [`${origin}/og.png`],
     },
   };

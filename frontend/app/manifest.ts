@@ -2,8 +2,8 @@ import type { MetadataRoute } from "next";
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "PourLog",
-    short_name: "PourLog",
+    name: "Sipster",
+    short_name: "Sipster",
     description: "Logi, hinda ja avasta jooke koos oma sõpradega.",
     start_url: "/",
     display: "standalone",

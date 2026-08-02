@@ -1,4 +1,4 @@
-# PourLog — Python edition
+# Sipster — Python edition
 
 This is a dependency-free Python conversion of the original Express API. It
 uses SQLite instead of PostgreSQL and preserves the original HTTP endpoints and

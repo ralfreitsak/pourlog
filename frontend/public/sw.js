@@ -1,4 +1,4 @@
-const CACHE = "pourlog-v3";
+const CACHE = "sipster-v1";
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -37,10 +37,10 @@ self.addEventListener("fetch", (event) => {
 
 self.addEventListener("push", (event) => {
   let payload = {
-    title: "PourLog",
+    title: "Sipster",
     body: "Sul on uus teavitus.",
     url: "/",
-    tag: "pourlog-notification",
+    tag: "sipster-notification",
   };
   if (event.data) {
     try {

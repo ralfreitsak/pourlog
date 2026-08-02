@@ -1,6 +1,6 @@
-# PourLog frontend
+# Sipster frontend
 
-Installitav veebirakendus (PWA), mis kasutab PourLogi Python API-t.
+Installitav veebirakendus (PWA), mis kasutab Sipsteri Python API-t.
 
 ## Käivitamine
 
