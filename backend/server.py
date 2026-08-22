@@ -1618,7 +1618,10 @@ class SipsterHandler(BaseHTTPRequestHandler):
                 sql = f"""SELECT c.drink_id drinkId,u.display_name displayName,c.rating
                           FROM check_ins c JOIN users u ON u.id=c.user_id
                           WHERE c.drink_id IN ({placeholders(drink_ids)})
-                            AND c.user_id IN ({placeholders(friends)}) AND c.rating IS NOT NULL
+                            AND c.user_id IN ({placeholders(friends)})
+                            AND c.status='RATED'
+                            AND c.visibility IN ('PUBLIC','FRIENDS')
+                            AND c.rating IS NOT NULL
                           ORDER BY c.created_at DESC"""
                 for row in many(conn, sql, tuple(drink_ids + friends)):
                     ratings.setdefault(row.pop("drinkId"), []).append(row)
@@ -1644,16 +1647,23 @@ class SipsterHandler(BaseHTTPRequestHandler):
             if not drink:
                 raise APIError(404, "Drink not found")
             friends = friend_ids(conn, user_id)
-            rated: list[dict[str, Any]] = []
+            friend_access = ""
+            params: list[Any] = [drink_id, user_id]
             if friends:
-                rated = many(
-                    conn,
-                    f"""SELECT u.display_name displayName,c.rating,c.note,c.created_at createdAt
-                        FROM check_ins c JOIN users u ON u.id=c.user_id
-                        WHERE c.drink_id=? AND c.user_id IN ({placeholders(friends)})
-                          AND c.rating IS NOT NULL ORDER BY c.created_at DESC""",
-                    tuple([drink_id] + friends),
+                friend_access = (
+                    f" OR (c.user_id IN ({placeholders(friends)}) "
+                    "AND c.visibility IN ('PUBLIC','FRIENDS'))"
                 )
+                params.extend(friends)
+            rated = many(
+                conn,
+                f"""SELECT u.display_name displayName,c.rating,c.note,c.created_at createdAt
+                    FROM check_ins c JOIN users u ON u.id=c.user_id
+                    WHERE c.drink_id=? AND c.status='RATED' AND c.rating IS NOT NULL
+                      AND (c.user_id=?{friend_access})
+                    ORDER BY c.created_at DESC""",
+                tuple(params),
+            )
             drink["friendsWhoRated"] = rated
         self.respond(drink)
 
